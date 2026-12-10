@@ -336,10 +336,6 @@ export default function ModelsScreen() {
   function requestSessionSwitch(provider: ProviderRow, modelId: string) {
     const t = target;
     if (busy || !t) return;
-    if (t.streaming) {
-      Alert.alert('Hermes is responding', 'Stop the current turn before switching this chat’s model.');
-      return;
-    }
     // Compare on the display name: session.info.model and /api/model/options
     // ids may differ in provider-namespacing, but their trailing segment matches.
     if (t.modelId && modelDisplayName(modelId) === modelDisplayName(t.modelId)) return;
@@ -348,7 +344,7 @@ export default function ModelsScreen() {
       `This chat will use ${modelDisplayName(modelId)} via ${provider.name}. Other chats and new chats are unaffected.`,
       [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'Switch', onPress: () => void applySessionSwitch(t, provider.slug, modelId, false) },
+        { text: 'Switch', onPress: () => void applySessionSwitch(t, provider.slug, modelId) },
       ],
     );
   }
@@ -357,12 +353,12 @@ export default function ModelsScreen() {
     t: SessionModelTarget,
     provider: string,
     model: string,
-    confirmExpensive: boolean,
+    confirm?: string,
   ) {
     setBusy(true);
     setError(null);
     setNotice(null);
-    const outcome = await t.switchModel(provider, model, confirmExpensive);
+    const outcome = await t.switchModel(provider, model, confirm);
     setBusy(false);
     switch (outcome.kind) {
       case 'ok':
@@ -375,12 +371,12 @@ export default function ModelsScreen() {
           {
             text: 'Switch anyway',
             style: 'destructive',
-            onPress: () => void applySessionSwitch(t, provider, model, true),
+            onPress: () => void applySessionSwitch(t, provider, model, outcome.token),
           },
         ]);
         break;
-      case 'busy':
-        Alert.alert('Hermes is responding', 'Stop the current turn before switching this chat’s model.');
+      case 'deferred':
+        Alert.alert('Model switch queued', 'It applies after this reply.', [{ text: 'OK', onPress: () => router.back() }]);
         break;
       case 'error':
         setError(outcome.message || 'The gateway did not accept the model switch.');
@@ -425,7 +421,7 @@ export default function ModelsScreen() {
           </Text>
           {sessionStreaming ? (
             <Text style={{ color: colors.textDim, fontSize: 12.5, marginHorizontal: 4 }}>
-              Hermes is responding — stop the current turn to switch this chat&apos;s model.
+              Hermes is responding. A model switch applies after this reply.
             </Text>
           ) : null}
 
@@ -444,7 +440,7 @@ export default function ModelsScreen() {
                           ? !!sessionModelId && modelDisplayName(m) === modelDisplayName(sessionModelId)
                           : current?.provider === p.slug && current?.model === m
                       }
-                      disabled={busy || sessionStreaming}
+                      disabled={busy}
                       unavailable={isModelUnavailable(p, m)}
                       pricing={pricingLine(p.pricing?.[m])}
                       badges={hintBadges(p.capabilities?.[m])}

@@ -710,7 +710,7 @@ export default function ChatScreen() {
       sessionId: liveIdRef.current ?? '',
       modelId: currentModelId,
       streaming: busy,
-      switchModel: (provider, model, confirmExpensive) => {
+      switchModel: (provider, model, confirm) => {
         const t = transportRef.current;
         const sid = liveIdRef.current;
         if (!t || !sid) {
@@ -720,8 +720,9 @@ export default function ChatScreen() {
           sessionId: sid,
           provider,
           model,
-          confirmExpensive,
-          resumeSession: () => t.resumeStored(), // 4001 → resume + retry once
+          confirm,
+          session: t.session,
+          resumeSession: () => t.resumeStored(), // not held → resume + retry once
         });
       },
     });

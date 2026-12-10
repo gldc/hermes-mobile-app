@@ -1,6 +1,7 @@
 // src/lib/submit.ts — `prompt.submit` at hermes-agent v1.0.0, pure with injected I/O.
 import { RpcError, type GatewayClient } from '@/api/gatewayClient';
 import { withStaleSessionRetry } from '@/api/stale-session';
+import { randomId } from './random-id';
 
 export interface SubmitDeps {
   call: GatewayClient['call'];
@@ -12,13 +13,6 @@ export interface SubmitDeps {
  * reload history instead of waiting for them. */
 export type Submit = (sessionId: string, text: string) => Promise<{ alreadyDone: boolean }>;
 
-/** 128 random bits in hex. An idempotency key, not a secret (React Native has no crypto.randomUUID). */
-function newSubmissionId(): string {
-  let id = '';
-  for (let i = 0; i < 4; i++) id += Math.floor(Math.random() * 0x1_0000_0000).toString(16).padStart(8, '0');
-  return id;
-}
-
 /**
  * The gateway runs a `submission_id` once, so the same send keeps its id: on the retry after a
  * resume, and when the user sends the same text again after a failure that left the outcome
@@ -27,7 +21,7 @@ function newSubmissionId(): string {
 export function createSubmitter(deps: SubmitDeps): Submit {
   let unconfirmed: { text: string; id: string } | null = null;
   return async (sessionId, text) => {
-    const submission_id = unconfirmed?.text === text ? unconfirmed.id : newSubmissionId();
+    const submission_id = unconfirmed?.text === text ? unconfirmed.id : randomId();
     try {
       const res = await withStaleSessionRetry(
         sessionId,
