@@ -66,6 +66,19 @@ describe('session state record', () => {
   });
 });
 
+describe('replay epoch', () => {
+  it("a reconnect asks for replay with the epoch the session's resume reported", async () => {
+    const { gw, t } = setup();
+    gw.responders['session.resume'] = () => ({ session_id: 'live-1', message_count: 0, messages: [], info: {}, running: true, replay_epoch: 'e7' });
+    gw.responders['session.events.since'] = () => ({ events: [], latest_seq: 1, truncated: false, count: 0, epoch: 'e7' });
+    await t.orchestrator.start();
+    gw.current().serverSend(event('message.start', {}, { session_id: 'live-1', seq: 1 }));
+    gw.current().drop();
+    await settle(10);
+    expect(gw.current().sentFor('session.events.since')[0].params).toMatchObject({ session_id: 'live-1', replay_epoch: 'e7' });
+  });
+});
+
 describe('handshake', () => {
   it('frame order on the wire: client.capabilities before session.resume', async () => {
     const { gw, t } = setup();

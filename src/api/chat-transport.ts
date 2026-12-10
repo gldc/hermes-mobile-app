@@ -109,6 +109,7 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
     orchestrator,
     async resumeStored() {
       const res = await client.call('session.resume', opts.resumeParams());
+      orchestrator.noteEpoch(res.session_id, res.replay_epoch);
       seedFromResume(res, {
         onLiveSessionId: opts.onLiveSessionId,
         onResumed,

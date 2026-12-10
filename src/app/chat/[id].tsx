@@ -845,6 +845,7 @@ export default function ChatScreen() {
       if (!liveIdRef.current) {
         const created = await t.client.call('session.create', newSessionParams(profileRef.current));
         t.session.note(created.session_id, created);
+        t.orchestrator.noteEpoch(created.session_id, created.replay_epoch);
         liveIdRef.current = created.session_id;
         setPill((p) => withResumedModel(p, created.info));
         if (created.stored_session_id) storedIdRef.current = created.stored_session_id;

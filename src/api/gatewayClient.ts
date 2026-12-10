@@ -51,7 +51,8 @@ type Canonical =
   | 'clarify.respond'
   | 'clarify.lock'
   | 'session.interrupt'
-  | 'session.steer';
+  | 'session.steer'
+  | 'session.events.since';
 export type GatewayRpcMethods = Omit<RpcMethods, Canonical> & Pick<CanonicalRpcMethods, Canonical>;
 
 export interface GatewayClientDeps {

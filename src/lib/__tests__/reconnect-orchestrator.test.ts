@@ -248,12 +248,12 @@ describe('sequence order', () => {
 
     it('a backend restart (epoch change) on the probe: history replace, watermarks reset, no replay', async () => {
       const h = longTurn();
-      h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'e1' } } as any);
+      h.orch.noteEpoch('live-1', 'e1');
       h.results['session.events.since'] = [since([], { truncated: true, epoch: 'e2' })];
       await h.orch.reconnect('close');
       expect(h.client.call).toHaveBeenCalledTimes(2);
       expect(h.log).toContain('history:stored-1');
-      expect(h.applied.filter((e) => e.type !== 'gateway.ready')).toEqual([]);
+      expect(h.applied).toEqual([]);
       // the reset is real: the next running reconnect has no anchor, so it does not replay at all
       h.results['session.resume'] = [resume({ running: true })];
       await h.orch.reconnect('close');
@@ -607,15 +607,60 @@ describe('socket death after resume (fix round 1)', () => {
   });
 });
 
-describe('epoch (backend restart)', () => {
-  it('a changed gateway.ready replay_epoch clears watermarks, so replay is skipped', async () => {
+describe('replay epoch (per session)', () => {
+  const frame = (session_id: string, seq: number, replay_epoch: string) => ({ type: 'message.delta', session_id, seq, replay_epoch, payload: {} }) as any;
+  const sinceCalls = (h: ReturnType<typeof harness>) => h.client.call.mock.calls.filter((c) => c[0] === 'session.events.since').map((c) => c[1]);
+
+  it("sends the session's epoch, learned from an event frame", async () => {
     const h = harness();
-    h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'e1' } } as any);
-    h.orch.noteSeq('live-1', 97);
-    h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'e2' } } as any);
-    h.results['session.resume'] = [resume({ running: true })];
+    h.orch.onLiveEvent(frame('live-1', 4, 'e1'));
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e1' })];
+    h.results['session.events.since'] = [since([]), since([])];
     await h.orch.reconnect('close');
-    expect(h.client.call).not.toHaveBeenCalledWith('session.events.since', expect.anything());
+    expect(sinceCalls(h)[0]).toEqual({ session_id: 'live-1', last_seen: 4, replay_epoch: 'e1' });
+  });
+
+  it('a resume with another epoch (gateway restart) drops that session\'s watermark: history only', async () => {
+    const h = harness();
+    h.orch.noteEpoch('live-1', 'e1');
+    h.orch.noteSeq('live-1', 97);
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e2' })];
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)).toEqual([]);
+    expect(h.log).toContain('history:stored-1');
+  });
+
+  it('an epoch change touches only its own session', async () => {
+    const h = harness();
+    h.orch.onLiveEvent(frame('live-1', 4, 'e1'));
+    h.orch.onLiveEvent(frame('other', 9, 'o1'));
+    h.orch.onLiveEvent(frame('other', 1, 'o2'));
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e1' })];
+    h.results['session.events.since'] = [since([]), since([])];
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)[0]).toMatchObject({ session_id: 'live-1', last_seen: 4 });
+  });
+
+  it('gateway.ready says nothing about any session', async () => {
+    const h = harness();
+    h.orch.noteEpoch('live-1', 'e1');
+    h.orch.noteSeq('live-1', 97);
+    h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'process-epoch' } } as any);
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e1' })];
+    h.results['session.events.since'] = [since([]), since([])];
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)[0]).toMatchObject({ last_seen: 97, replay_epoch: 'e1' });
+  });
+
+  it('snapshot_required with no usable gap forgets the watermark, so the next reconnect does not ask again', async () => {
+    const h = harness();
+    h.orch.noteSeq('live-1', 5);
+    h.results['session.resume'] = [resume({ running: true }), resume({ running: true })];
+    h.results['session.events.since'] = [since([], { truncated: true, snapshot_required: true })];
+    await h.orch.reconnect('close');
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)).toHaveLength(1);
+    expect(h.applied).toEqual([]);
   });
 });
 
