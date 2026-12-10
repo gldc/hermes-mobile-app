@@ -213,19 +213,9 @@ export function turnActionFor(e: { type: string; payload?: unknown; replayed?: b
   }
 }
 
-/** Is a turn running, per a `session.resume` result (0.21.5 `running`/`status`, both tags `inflight`)? */
-export function resumeRunning(res: {
-  running?: boolean | null;
-  status?: string | null;
-  inflight?: { streaming?: boolean } | null;
-}): boolean {
-  return (
-    res.running === true ||
-    res.inflight?.streaming === true ||
-    res.status === 'working' ||
-    res.status === 'waiting' ||
-    res.status === 'starting'
-  );
+/** Is a turn running, per a `session.resume` result? */
+export function resumeRunning(res: { running?: boolean | null }): boolean {
+  return res.running === true;
 }
 
 // ── request helpers ──

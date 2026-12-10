@@ -47,6 +47,23 @@ function setup(opts: { stored?: string | null; history?: () => Promise<void>; on
   return { gw, t, applied, historyCalls, getLive: () => liveId, setStored: (s: string) => (stored = s) };
 }
 
+describe('session state record', () => {
+  it('takes generation and revision from the resume result, then from event frames', async () => {
+    const { gw, t } = setup();
+    gw.responders['session.resume'] = () => ({
+      session_id: 'live-1', message_count: 0, messages: [], info: {}, running: false, revision: 4, execution_generation: 2,
+    });
+    await t.orchestrator.start();
+    expect(t.session.get('live-1')).toEqual({ executionGeneration: 2, revision: 4 });
+    gw.current().serverSend({
+      jsonrpc: '2.0', method: 'event',
+      params: { type: 'message.start', session_id: 'live-1', seq: 1, execution_generation: 3, payload: {} },
+    });
+    gw.current().serverSend(event('session.info', { revision: 5, execution_generation: 3, running: false }, { session_id: 'live-1', seq: 2 }));
+    expect(t.session.get('live-1')).toEqual({ executionGeneration: 3, revision: 5 });
+  });
+});
+
 describe('handshake', () => {
   it('frame order on the wire: client.capabilities before session.resume', async () => {
     const { gw, t } = setup();

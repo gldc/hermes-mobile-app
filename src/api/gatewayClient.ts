@@ -3,6 +3,7 @@
 import {
   JsonRpcGatewayClient,
   JsonRpcGatewayError,
+  type CanonicalRpcMethods,
   type ConnectionState,
   type GatewayEvent,
   type RpcMethods,
@@ -39,6 +40,11 @@ const REASON_TEXT: Record<string, string> = {
   runtime_draining: 'The gateway is restarting — try again.',
   storage_unavailable: "The gateway can't reach its database — try again.",
 };
+
+/** The methods this app calls that the v1.0.0 session authority shapes differently from the
+ * legacy gateway: for these the canonical contract wins. */
+type Canonical = 'session.create' | 'session.resume';
+export type GatewayRpcMethods = Omit<RpcMethods, Canonical> & Pick<CanonicalRpcMethods, Canonical>;
 
 export interface GatewayClientDeps {
   /** Today's makeNativeSocket — no Origin header (spec §4.1, review m1). */
@@ -134,12 +140,12 @@ export class GatewayClient {
     return this.inner.connectionState === 'open' && this.socket?.readyState === WS_OPEN;
   }
 
-  call<M extends keyof RpcMethods>(
+  call<M extends keyof GatewayRpcMethods>(
     method: M,
-    params: RpcMethods[M]['params'],
-  ): Promise<RpcMethods[M]['result']> {
+    params: GatewayRpcMethods[M]['params'],
+  ): Promise<GatewayRpcMethods[M]['result']> {
     return this.inner
-      .request<RpcMethods[M]['result']>(method, params as unknown as Record<string, unknown>)
+      .request<GatewayRpcMethods[M]['result']>(method, params as unknown as Record<string, unknown>)
       .catch((e: unknown) => {
         throw toRpcError(e);
       });

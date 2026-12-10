@@ -406,13 +406,6 @@ describe('sequence order', () => {
     expect(h.client.call).toHaveBeenCalledTimes(2); // no second events.since after a -32601
   });
 
-  it('seeds from inflight.streaming alone (0.20.4 shape)', async () => {
-    const h = harness();
-    h.results['session.resume'] = [resume({ inflight: { streaming: true } })];
-    await h.orch.reconnect('close');
-    expect(h.actions).toContainEqual({ type: 'resume.seeded', running: true });
-  });
-
   it('a fresh chat (no stored id) only connects', async () => {
     const h = harness();
     h.setStored(null);

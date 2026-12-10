@@ -18,6 +18,8 @@ export type { ServerRequest, ServerRequestHandler } from './json-rpc-channel';
 export type { GatewayEvent, GatewayEventName, GatewayEventMap } from './gateway-events';
 export type {
   RpcMethods,
+  CanonicalRpcMethods,
+  CanonicalCreateParams,
   ServerRequestMap,
   ApprovalRequestParams,
   ApprovalResult,

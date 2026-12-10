@@ -5,7 +5,7 @@
 //   1. client.connect(fresh ticket URL) — the adapter invalidates the old generation first and
 //      resolves only after gateway.ready (+1 tick), so capabilities precede resume.
 //   2. session.resume (open_requests are routed into cards by the channel before it resolves;
-//      running/status/inflight seed the turn state).
+//      `running` seeds the turn state).
 //   3. history replace (cards live outside items, so they survive). start({historyLoaded:true})
 //      skips it on the initial run: the screen's first paint already loaded it (review I1).
 //   4. in-flight replay via session.events.since, from the turn anchor (fallback: the highest
@@ -15,12 +15,12 @@
 //      the watermark is replayed, and step 3 is skipped unless a turn ended in the gap (A1;
 //      see historyAndReplay).
 //   5. live events that arrived during 2–4 were parked; flush them in seq order, deduped.
-import { RpcError, type GatewayClient } from '@/api/gatewayClient';
+import { RpcError, type GatewayClient, type GatewayRpcMethods } from '@/api/gatewayClient';
 import type { GatewayEvent, RpcMethods } from '@/vendor/hermes-gateway';
 import { backoffMs, MAX_RECONNECT_ATTEMPTS } from './reconnect';
 import { resumeRunning, type TurnAction } from './turn-controller';
 
-type ResumeResult = RpcMethods['session.resume']['result'];
+type ResumeResult = GatewayRpcMethods['session.resume']['result'];
 
 export type ReconnectTrigger = 'close' | 'heartbeat' | 'foreground' | 'stop-timeout';
 
@@ -34,7 +34,7 @@ export interface OrchestratorDeps {
   client: Pick<GatewayClient, 'connect' | 'invalidate' | 'call' | 'isOpen'>;
   mintUrl: () => Promise<string>;
   storedSessionId: () => string | null;
-  resumeParams: () => RpcMethods['session.resume']['params'];
+  resumeParams: () => GatewayRpcMethods['session.resume']['params'];
   loadHistory: (storedId: string) => Promise<void>;
   dispatch: (a: TurnAction) => void;
   /** The ONE event sink (live and replayed). Replayed events arrive with `replayed: true`. */

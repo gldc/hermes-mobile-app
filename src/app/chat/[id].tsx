@@ -8,7 +8,7 @@ import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, Share, Text
 import Animated, { FadeIn, useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { createChatTransport, type ChatTransport } from '@/api/chat-transport';
-import { RpcError, makeNativeSocket, type GatewayClient } from '@/api/gatewayClient';
+import { RpcError, makeNativeSocket, type GatewayClient, type GatewayRpcMethods } from '@/api/gatewayClient';
 import { getModelInfo } from '@/api/models';
 import { clearStartedDraft, setStartedDraft } from '@/draft-chat-store';
 import { clearSessionMcpTarget, createSessionMcpTarget, publishSessionMcpTarget } from '@/session-mcp-store';
@@ -25,7 +25,7 @@ import {
 } from '@/lib/model-pill';
 import { withProfile } from '@/api/profiles';
 import { listSkills } from '@/api/skills';
-import type { GatewayEvent, GatewayEventMap, RpcMethods } from '@/vendor/hermes-gateway';
+import type { GatewayEvent, GatewayEventMap } from '@/vendor/hermes-gateway';
 import { setAttachHandler } from '@/attach-bus';
 import { ApprovalCard } from '@/components/approval-card';
 import { ClarifyCard, type ClarifyResponder } from '@/components/clarify-card';
@@ -50,6 +50,7 @@ import type { ReconnectOrchestrator, ReconnectPhase } from '@/lib/reconnect-orch
 import { createRequestResponder, type RequestResponder } from '@/lib/request-answers';
 import type { RequestRegistry } from '@/lib/request-registry';
 import { shouldWarn } from '@/lib/request-router';
+import { newSessionParams } from '@/lib/session-state';
 import { provenanceForCard, type SkillsLookup } from '@/lib/secure-entry';
 import { emptyBatch, finalizeBatch, reduceSubagentEvent } from '@/lib/subagent-progress';
 import { parseTodoList } from '@/lib/todo';
@@ -202,10 +203,10 @@ export default function ChatScreen() {
 
   /** Typed call on this screen's single client. A's `gw()` is null before mount/after unmount;
    *  this rejects (never throws synchronously) so command/answer code can treat it as a failure. */
-  function callGw<M extends keyof RpcMethods>(
+  function callGw<M extends keyof GatewayRpcMethods>(
     method: M,
-    params: RpcMethods[M]['params'],
-  ): Promise<RpcMethods[M]['result']> {
+    params: GatewayRpcMethods[M]['params'],
+  ): Promise<GatewayRpcMethods[M]['result']> {
     const client = gw();
     return client ? client.call(method, params) : Promise.reject(new RpcError('Not connected.', -1));
   }
@@ -825,7 +826,8 @@ export default function ChatScreen() {
       // Sessions are minted lazily on the first message so abandoned "new
       // chat" screens never create empty sessions server-side.
       if (!liveIdRef.current) {
-        const created = await t.client.call('session.create', withProfile({}, profileRef.current));
+        const created = await t.client.call('session.create', newSessionParams(profileRef.current));
+        t.session.note(created.session_id, created);
         liveIdRef.current = created.session_id;
         setPill((p) => withResumedModel(p, created.info));
         if (created.stored_session_id) storedIdRef.current = created.stored_session_id;

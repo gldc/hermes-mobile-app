@@ -81,12 +81,9 @@ describe('event → action', () => {
     expect(completeStatus({ status: 'weird' })).toBe('complete');
     expect(completeStatus({ status: 'interrupted' })).toBe('interrupted');
   });
-  it('resumeRunning reads running / status / inflight', () => {
+  it('resumeRunning reads the snapshot\'s running flag', () => {
     expect(resumeRunning({ running: true })).toBe(true);
-    expect(resumeRunning({ status: 'working' })).toBe(true);
-    expect(resumeRunning({ status: 'waiting' })).toBe(true);
-    expect(resumeRunning({ inflight: { streaming: true } })).toBe(true);
-    expect(resumeRunning({ running: false, status: 'idle', inflight: null })).toBe(false);
+    expect(resumeRunning({ running: false })).toBe(false);
   });
 });
 
