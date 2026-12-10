@@ -13,7 +13,7 @@ import {
   type ClarifyDraft,
   type ClarifyQuestionView,
 } from '@/lib/clarify';
-import type { ClarifyAnswer, RequestResponder } from '@/lib/request-answers';
+import type { AnswerOutcome, ClarifyAnswer, RequestResponder } from '@/lib/request-answers';
 import { cancelLabel, type RequestCardState } from '@/lib/turn-controller';
 import { useTheme } from '@/theme';
 
@@ -272,7 +272,8 @@ export function ClarifyCard({
     if (out === 'failed') setNote({ text: "Couldn't send every answer. Try again.", openOnly: true });
   }
 
-  function finish(result: { ok: true } | { ok: false; message: string }) {
+  async function finish(answering: Promise<AnswerOutcome>) {
+    const result = await answering;
     setNote(result.ok ? null : { text: result.message, openOnly: false });
   }
 
@@ -312,7 +313,7 @@ export function ClarifyCard({
         <Text style={{ color: colors.textDim, fontSize: 14, lineHeight: 20 }}>{"This request can't be shown."}</Text>
         {pending ? (
           <View style={{ flexDirection: 'row' }}>
-            <CardButton label="Skip" a11y="Skip this request" onPress={() => finish(responder.clarifySkipAll(card))} flex />
+            <CardButton label="Skip" a11y="Skip this request" onPress={() => void finish(responder.clarifySkipAll(card))} flex />
           </View>
         ) : (
           <SettledRow card={card} />
@@ -349,16 +350,18 @@ export function ClarifyCard({
       {pending ? (
         view.batch ? (
           <View style={{ flexDirection: 'row', gap: 10 }}>
-            <CardButton label="Skip all" a11y="Skip all questions" onPress={() => finish(responder.clarifySkipAll(card))} disabled={busy} flex />
+            <CardButton label="Skip all" a11y="Skip all questions" onPress={() => void finish(responder.clarifySkipAll(card))} disabled={busy} flex />
             <CardButton label="Submit all" a11y="Submit all answers" onPress={() => void submitAll()} disabled={busy} primary flex />
           </View>
         ) : (
           <View style={{ flexDirection: 'row', gap: 10 }}>
-            <CardButton label="Skip" a11y="Skip question" onPress={() => finish(responder.clarifySingle(card, ''))} flex />
+            <CardButton label="Skip" a11y="Skip question" onPress={() => void finish(responder.clarifySingle(card, ''))} flex />
             <CardButton
               label="Send"
               a11y="Send answer"
-              onPress={() => singleAnswer !== null && finish(responder.clarifySingle(card, singleAnswer))}
+              onPress={() => {
+                if (singleAnswer !== null) void finish(responder.clarifySingle(card, singleAnswer));
+              }}
               disabled={singleAnswer === null}
               primary
               flex

@@ -9,14 +9,14 @@ const colors = palettes.light; // jest's color scheme
 jest.mock('../src/components/icon', () => ({ Icon: () => null }));
 
 const card = (params: Record<string, unknown>, over: Partial<RequestCardState> = {}): RequestCardState => ({
-  id: 'srq-c', kind: 'clarify', method: 'clarify', status: 'pending', legacy: false, receivedAt: 0, anchorKey: null,
+  id: 'srq-c', kind: 'clarify', method: 'clarify', status: 'pending', receivedAt: 0, anchorKey: null,
   params: { session_id: 's', ...params }, ...over,
 });
 const responder = () => ({
-  clarifySingle: jest.fn((_c: RequestCardState, _a: string | string[]) => ({ ok: true as const })),
+  clarifySingle: jest.fn(async (_c: RequestCardState, _a: string | string[]) => ({ ok: true as const })),
   clarifyLock: jest.fn(async (_c: RequestCardState, _q: string, _a: string | string[]) => 'ok' as const),
   clarifySubmitAll: jest.fn(async (_c: RequestCardState, _a: { qid: string; answer: string | string[] }[]) => 'resolved' as const),
-  clarifySkipAll: jest.fn((_c: RequestCardState) => ({ ok: true as const })),
+  clarifySkipAll: jest.fn(async (_c: RequestCardState) => ({ ok: true as const })),
 });
 const batch = {
   questions: [
@@ -68,7 +68,7 @@ test('single multi-select: checkboxes, sends an array', async () => {
 test('batch: Confirm on a multi-select question locks a real array, not a joined string', async () => {
   const r = responder();
   const c = card({
-    questions: [{ qid: 'q0', question: 'Pick', choices: ['A', 'B', 'C'], multi_select: true }],
+    questions: [{ qid: 'q0', question: 'Pick', choices: ['A', 'B', 'C'], multi_select: true }, batch.questions[1]],
   });
   await render(<ClarifyCard card={c} responder={r} />);
   await fireEvent.press(screen.getByRole('checkbox', { name: 'A' }));
@@ -78,6 +78,18 @@ test('batch: Confirm on a multi-select question locks a real array, not a joined
   const sentAnswer = r.clarifyLock.mock.calls[0][2];
   expect(Array.isArray(sentAnswer)).toBe(true);
   expect(typeof sentAnswer).not.toBe('string');
+});
+
+test('a one-question batch looks like a single question: Send, no Confirm or Submit all', async () => {
+  const r = responder();
+  const c = card({ questions: [batch.questions[0]] });
+  await render(<ClarifyCard card={c} responder={r} />);
+  expect(screen.getByText('Hermes has a question')).toBeOnTheScreen();
+  expect(screen.getByText('Which env?')).toBeOnTheScreen();
+  expect(screen.queryByRole('button', { name: /Confirm|Submit all/ })).toBeNull();
+  await fireEvent.press(screen.getByRole('radio', { name: 'prod' }));
+  await fireEvent.press(screen.getByRole('button', { name: 'Send answer' }));
+  expect(r.clarifySingle).toHaveBeenCalledWith(c, 'prod');
 });
 
 test('batch: Confirm locks one question, per-question Skip locks ""', async () => {
@@ -122,8 +134,8 @@ test('a failed lock shows a retry note', async () => {
 test('single: a failed Send is retried and the note clears on success', async () => {
   const r = responder();
   r.clarifySingle
-    .mockReturnValueOnce({ ok: false, message: "Couldn't send that answer. Try again." } as never)
-    .mockReturnValueOnce({ ok: true });
+    .mockResolvedValueOnce({ ok: false, message: "Couldn't send that answer. Try again." } as never)
+    .mockResolvedValueOnce({ ok: true });
   const c = card({ question: 'Color?', choices: ['Blue'] });
   await render(<ClarifyCard card={c} responder={r} />);
   await fireEvent.press(screen.getByRole('radio', { name: 'Blue' }));
@@ -135,7 +147,7 @@ test('single: a failed Send is retried and the note clears on success', async ()
 
 test('batch: a failed Skip all shows a note and the card stays pending', async () => {
   const r = responder();
-  r.clarifySkipAll.mockReturnValueOnce({ ok: false, message: "Couldn't skip. Try again." } as never);
+  r.clarifySkipAll.mockResolvedValueOnce({ ok: false, message: "Couldn't skip. Try again." } as never);
   const c = card(batch);
   await render(<ClarifyCard card={c} responder={r} />);
   await fireEvent.press(screen.getByRole('button', { name: 'Skip all questions' }));

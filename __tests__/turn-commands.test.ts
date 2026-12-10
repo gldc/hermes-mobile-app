@@ -9,6 +9,10 @@ import {
 import type { TurnAction, TurnState } from '../src/lib/turn-controller';
 
 const unsubscribed = () => new RpcError('permission_denied', 4001, { reason: 'permission_denied', field: 'subscription' });
+/** What every submit carries at v1.0.0. */
+const submitted = (session_id: string, text: string) => ({
+  session_id, text, queued: true, clarify_batch: true, submission_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+});
 const gone = () => new RpcError('not_found', 4001, { reason: 'not_found' });
 
 function harness() {
@@ -40,6 +44,7 @@ function harness() {
       return live; // A's ChatTransport.resumeStored() resolves the fresh live id
     }),
     reconnect: jest.fn(async () => {}),
+    reloadHistory: jest.fn(async () => {}),
     setTimer: (fn, ms) => {
       const t = { fn, ms, cancelled: false };
       timers.push(t);
@@ -170,14 +175,14 @@ describe('steer', () => {
     const h = harness();
     h.reply('session.steer', { status: 'rejected', text: 'x' });
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
-    expect(h.calls[1]).toEqual({ method: 'prompt.submit', params: { session_id: 'live-1', text: 'x', queued: true } });
+    expect(h.calls[1]).toEqual({ method: 'prompt.submit', params: submitted('live-1', 'x') });
     expect(h.actions).toEqual([{ type: 'submit.sent' }]);
   });
   it('4010 (agent still building) → queued submit, never a plain submit', async () => {
     const h = harness();
     h.reply('session.steer', new RpcError('agent not ready', 4010));
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
-    expect(h.calls[1].params).toEqual({ session_id: 'live-1', text: 'x', queued: true });
+    expect(h.calls[1].params).toEqual(submitted('live-1', 'x'));
   });
   it('not subscribed → resume and retry the steer once', async () => {
     const h = harness();
@@ -193,6 +198,14 @@ describe('steer', () => {
     h.reply('session.steer', new RpcError('failed', 5000));
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'error', message: 'failed' });
     expect(h.calls).toHaveLength(1);
+  });
+  it('a fallback submit the gateway had already finished reloads history instead of waiting', async () => {
+    const h = harness();
+    h.reply('session.steer', { status: 'rejected', text: 'x' });
+    h.reply('prompt.submit', { status: 'terminal', outcome: 'completed' });
+    expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
+    expect(h.deps.reloadHistory).toHaveBeenCalledTimes(1);
+    expect(h.actions).toEqual([]);
   });
   it('a failing fallback submit is an error outcome', async () => {
     const h = harness();

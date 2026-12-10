@@ -4,8 +4,8 @@
 // Sequence per attempt:
 //   1. client.connect(fresh ticket URL) — the adapter invalidates the old generation first and
 //      resolves only after gateway.ready (+1 tick), so capabilities precede resume.
-//   2. session.resume (open_requests are routed into cards by the channel before it resolves;
-//      `running` seeds the turn state).
+//   2. session.resume (open_requests are routed into cards by the channel before it resolves,
+//      `prompts` right after; `running` seeds the turn state).
 //   3. history replace (cards live outside items, so they survive). start({historyLoaded:true})
 //      skips it on the initial run: the screen's first paint already loaded it (review I1).
 //   4. in-flight replay via session.events.since, from the turn anchor (fallback: the highest
@@ -16,9 +16,9 @@
 //      see historyAndReplay).
 //   5. live events that arrived during 2–4 were parked; flush them in seq order, deduped.
 import { RpcError, type GatewayClient, type GatewayRpcMethods } from '@/api/gatewayClient';
-import type { GatewayEvent, RpcMethods } from '@/vendor/hermes-gateway';
+import type { CanonicalPendingPrompt, GatewayEvent, RpcMethods } from '@/vendor/hermes-gateway';
 import { backoffMs, MAX_RECONNECT_ATTEMPTS } from './reconnect';
-import { resumeRunning, type TurnAction } from './turn-controller';
+import { promptCardId, resumeRunning, type TurnAction } from './turn-controller';
 
 type ResumeResult = GatewayRpcMethods['session.resume']['result'];
 
@@ -41,6 +41,8 @@ export interface OrchestratorDeps {
   applyReplayedEvent: (e: GatewayEvent) => void;
   onLiveSessionId: (liveId: string) => void;
   sleep: (ms: number) => Promise<void>;
+  /** The session prompts the resume lists as open (they become cards). */
+  onPrompts?: (prompts: CanonicalPendingPrompt[]) => void;
   /** Additive (see plan "Contract deviations"): the full resume result (model pill, claim). */
   onResumed?: (res: ResumeResult) => void;
   /** Additive: progress for the reconnect note / error line / ready flag. */
@@ -75,13 +77,17 @@ function seqOf(e: GatewayEvent): number | null {
  */
 export function seedFromResume(
   res: ResumeResult,
-  sink: Pick<OrchestratorDeps, 'onLiveSessionId' | 'onResumed' | 'dispatch'>,
+  sink: Pick<OrchestratorDeps, 'onLiveSessionId' | 'onResumed' | 'onPrompts' | 'dispatch'>,
 ): boolean {
   sink.onLiveSessionId(res.session_id);
   sink.onResumed?.(res);
   const running = resumeRunning(res);
-  // The channel re-delivered these as cards before the resume resolved: they stay open (I2).
-  const openRequestIds = Array.isArray(res.open_requests) ? res.open_requests.map((r) => r.id) : undefined;
+  if (res.prompts?.length) sink.onPrompts?.(res.prompts);
+  // Everything this resume lists as open keeps its card (I2); other prompt cards are over.
+  const openRequestIds =
+    res.open_requests || res.prompts
+      ? [...(res.open_requests ?? []).map((r) => r.id), ...(res.prompts ?? []).map((p) => promptCardId(p.prompt_id))]
+      : undefined;
   sink.dispatch({ type: 'resume.seeded', running, openRequestIds });
   return running;
 }
@@ -323,7 +329,6 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
   return {
     reconnect(_trigger) {
       return singleFlight(async () => {
-        deps.dispatch({ type: 'socket.lost' });
         for (let attempt = 1; attempt <= MAX_RECONNECT_ATTEMPTS; attempt++) {
           if (disposed) return;
           deps.onPhase?.({ kind: 'attempt', attempt, max: MAX_RECONNECT_ATTEMPTS });

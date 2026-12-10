@@ -27,7 +27,7 @@ export interface ChatTransportOptions {
   onResumed?: (res: ResumeResult) => void;
   onPhase?: (p: ReconnectPhase) => void;
   /** Transcript side of every event (live and replayed), AFTER the turn store has been updated.
-   * Not called for events the request router consumed (request.cancel, legacy approval.request). */
+   * Not called for events the request router consumed (request.cancel and the prompt events). */
   applyEvent: (e: GatewayEvent) => void;
   /** Key of the last transcript item (a new card's anchor). */
   anchorKey: () => string | null;
@@ -84,6 +84,7 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
     applyReplayedEvent: sink,
     onLiveSessionId: opts.onLiveSessionId,
     onResumed,
+    onPrompts: (prompts) => router.receivePrompts(prompts),
     onPhase: opts.onPhase,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
   });
@@ -108,7 +109,12 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
     orchestrator,
     async resumeStored() {
       const res = await client.call('session.resume', opts.resumeParams());
-      seedFromResume(res, { onLiveSessionId: opts.onLiveSessionId, onResumed, dispatch: store.dispatch });
+      seedFromResume(res, {
+        onLiveSessionId: opts.onLiveSessionId,
+        onResumed,
+        onPrompts: (prompts) => router.receivePrompts(prompts),
+        dispatch: store.dispatch,
+      });
       return res.session_id;
     },
     dispose() {

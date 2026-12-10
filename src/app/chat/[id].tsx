@@ -66,12 +66,12 @@ import {
   withCardAnchors,
   type CardAnchors,
 } from '@/lib/transcript-rows';
+import { createSubmitter, type Submit } from '@/lib/submit';
 import { completionEffects, createTurnCommands, restoreSteerText, type TurnCommands } from '@/lib/turn-commands';
 import {
   completeStatus,
   composerMode,
   initialTurnModel,
-  isApprovalActionable,
   mergeRequestRows,
   type RequestCardState,
   type TranscriptRow,
@@ -224,12 +224,28 @@ export default function ChatScreen() {
       resumeStored: () =>
         transportRef.current?.resumeStored() ?? Promise.reject(new RpcError('Not connected.', -1)),
       reconnect: (trigger) => orchestratorRef.current?.reconnect(trigger) ?? Promise.resolve(),
+      reloadHistory,
       setTimer: (fn, ms) => {
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
       },
     });
     return commandsRef.current;
+  }
+  /** The submission already finished on the gateway: show what it stored. */
+  async function reloadHistory(): Promise<void> {
+    const stored = storedIdRef.current;
+    if (stored) await handlersRef.current?.loadHistory(stored);
+  }
+  // One submitter per screen: it remembers the id of a send whose outcome is unknown.
+  const submitRef = useRef<Submit | null>(null);
+  function submit(sessionId: string, text: string) {
+    submitRef.current ??= createSubmitter({
+      call: callGw,
+      resumeStored: () =>
+        transportRef.current?.resumeStored() ?? Promise.reject(new RpcError('Not connected.', -1)),
+    });
+    return submitRef.current(sessionId, text);
   }
   // Unmount: cancel a pending 15 s stop fallback so it never reconnects a dead screen.
   useEffect(() => () => commandsRef.current?.dispose(), []);
@@ -846,9 +862,12 @@ export default function ChatScreen() {
       // prompt.submit has no image params — stage the photo server-side first;
       // the next submit drains the attached-images queue (docs/contracts/attachments.md).
       if (image) await t.client.call('image.attach_bytes', buildAttachParams(sid, image));
-      // queued:true — never redirects or interrupts a busy session, even if our view of
-      // the turn state is stale (dc1-1 runs busy_input_mode: interrupt; spec §5.1).
-      await t.client.call('prompt.submit', { session_id: sid, text, queued: true });
+      const { alreadyDone } = await submit(sid, text);
+      if (alreadyDone) {
+        dispatchTurn({ type: 'resume.seeded', running: false }); // waiting → idle: no events will follow
+        setThinking(false);
+        await reloadHistory();
+      }
     } catch (e) {
       dispatchTurn({ type: 'event.error', replayed: false }); // waiting → idle
       setThinking(false);
@@ -911,7 +930,6 @@ export default function ChatScreen() {
         return (
           <ApprovalCard
             card={card}
-            actionable={isApprovalActionable(turn.requests, card.id)}
             onRespond={(choice) =>
               void responder().approve(card, choice).then((out) => {
                 if (!out.ok) setError(out.message);

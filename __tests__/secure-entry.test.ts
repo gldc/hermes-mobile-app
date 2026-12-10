@@ -6,7 +6,7 @@ import type { RequestCardState } from '../src/lib/turn-controller';
 
 const card = (method: 'secret' | 'sudo', params: Record<string, unknown>): RequestCardState => ({
   id: 'srq-s', kind: 'secure-entry', method, params: { session_id: 's', ...params }, status: 'pending',
-  legacy: false, receivedAt: 0, anchorKey: null,
+  receivedAt: 0, anchorKey: null,
 });
 
 test('timeouts: secret 300 s, sudo 120 s, never negative', () => {

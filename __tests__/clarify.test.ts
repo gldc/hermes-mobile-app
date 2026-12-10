@@ -19,6 +19,13 @@ test('choices null means a text field only, and multi_select is ignored without 
   expect(v?.questions[0]).toMatchObject({ choices: null, multiSelect: false });
 });
 
+// v1.0.0 sends every clarify of our turns as a batch, even one question: it draws as a single one.
+test('a one-question batch is shown as a single question and keeps its qid', () => {
+  const v = clarifyView({ session_id: 's', questions: [{ qid: 'q0', question: 'A?', choices: ['x'], multi_select: false }] });
+  expect(v?.batch).toBe(false);
+  expect(v?.questions.map((q) => q.qid)).toEqual(['q0']);
+});
+
 test('batch view keeps qids and per-question multi_select', () => {
   const v = clarifyView({
     session_id: 's',

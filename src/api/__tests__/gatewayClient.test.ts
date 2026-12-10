@@ -217,22 +217,6 @@ describe('GatewayClient events and server requests', () => {
   });
 });
 
-describe('0.20.4 legacy gateway', () => {
-  it('survives a ready without heartbeat/replay_epoch and a -32601 for client.capabilities', async () => {
-    const c = make();
-    const events: string[] = [];
-    c.onEvent((e) => events.push(e.type));
-    const sock = await connected(c, gatewayReady());
-    sock.replyError('client.capabilities', -32601, 'unknown method');
-    sock.serverSend(event('approval.request', { command: 'rm -rf build' }, { session_id: 'live-1' }));
-    const p = c.call('approval.respond', { session_id: 'live-1', choice: 'once' });
-    sock.reply('approval.respond', { resolved: 1 });
-    await expect(p).resolves.toEqual({ resolved: 1 });
-    expect(events).toEqual(['gateway.ready', 'approval.request']);
-    expect(c.isOpen).toBe(true);
-  });
-});
-
 // Compile-level checks (tsc runs over test files; this function never executes).
 function _typecheckOnly(c: GatewayClient) {
   // @ts-expect-error — unknown param key is a compile error (spec §4.3)

@@ -4,6 +4,7 @@
 // gateway call, the turn dispatch and the reconnect trigger; nothing here touches React.
 import { RpcError, type GatewayClient } from '@/api/gatewayClient';
 import { withStaleSessionRetry } from '@/api/stale-session'; // A: the one 4001 rule (resume + retry once)
+import { createSubmitter } from './submit';
 import type { CompleteStatus, TurnAction, TurnState } from './turn-controller';
 
 export const AGENT_BUILDING_CODE = 4010; // steer while the agent is still being built
@@ -18,6 +19,8 @@ export interface TurnCommandDeps {
    *  updates the live id + seeds the store; resolves the fresh live id. */
   resumeStored: () => Promise<string>;
   reconnect: (trigger: 'stop-timeout') => Promise<void>;
+  /** Replace the transcript with the stored one. */
+  reloadHistory: () => Promise<void>;
   /** setTimeout wrapper returning a canceller (injected for tests). */
   setTimer: (fn: () => void, ms: number) => () => void;
 }
@@ -51,6 +54,7 @@ export function completionEffects(
 }
 
 export function createTurnCommands(deps: TurnCommandDeps): TurnCommands {
+  const submit = createSubmitter(deps);
   let cancelFallback: (() => void) | null = null;
   const clearFallback = () => {
     cancelFallback?.();
@@ -69,8 +73,9 @@ export function createTurnCommands(deps: TurnCommandDeps): TurnCommands {
   }
 
   async function submitQueued(text: string): Promise<void> {
-    await onLiveSession((sid) => deps.call('prompt.submit', { session_id: sid, text, queued: true }));
-    deps.dispatch({ type: 'submit.sent' });
+    const { alreadyDone } = await submit(liveId(), text);
+    if (alreadyDone) await deps.reloadHistory();
+    else deps.dispatch({ type: 'submit.sent' });
   }
 
   async function stop(): Promise<StopOutcome> {

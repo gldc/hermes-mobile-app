@@ -1,7 +1,5 @@
 import { RpcError } from '../src/api/gatewayClient';
 import {
-  approvalResult,
-  clarifySingleResult,
   clarifySkipAllResult,
   createRequestResponder,
   valueResult,
@@ -11,7 +9,7 @@ import { initialTurnModel, reduceTurn, type RequestCardState, type TurnAction, t
 
 const base = (over: Partial<RequestCardState>): RequestCardState => ({
   id: 'srq-1', kind: 'approval', method: 'approval', params: {}, status: 'pending',
-  legacy: false, receivedAt: 0, anchorKey: null, ...over,
+  receivedAt: 0, anchorKey: null, ...over,
 });
 
 /** The responder guards on the STORE's card, as the screen wires it (final review m1): cards are put in
@@ -27,6 +25,7 @@ function harness(respondOk = true, stillHeld = false) {
   const replies: Record<string, unknown[]> = {};
   const respond = jest.fn((_id: string, _r: Record<string, unknown>) => respondOk);
   const drop = jest.fn();
+  let live: string | null = 'live-1';
   const deps: ResponderDeps = {
     registry: { respond, drop, has: () => stillHeld },
     call: (async (method: string, params: unknown) => {
@@ -39,7 +38,7 @@ function harness(respondOk = true, stillHeld = false) {
       actions.push(a);
       model = reduceTurn(model, a);
     },
-    liveSessionId: () => 'live-1',
+    liveSessionId: () => live,
     current: (id) => model.requests.find((r) => r.id === id),
   };
   return {
@@ -48,86 +47,94 @@ function harness(respondOk = true, stillHeld = false) {
     calls,
     respond,
     drop,
+    disconnect: () => (live = null),
     reply: (m: string, ...v: unknown[]) => (replies[m] = v),
     /** Put a card in the store (as the router does) and return it — the object a render holds. */
     card: (over: Partial<RequestCardState> = {}) => put(base(over)),
     clarify: (over: Partial<RequestCardState> = {}) => put(base({ kind: 'clarify', method: 'clarify', ...over })),
+    /** An approval prompt card, as the router builds it from `approval.request`. */
+    approval: (promptId = 'p1') =>
+      put(base({ id: `prompt:${promptId}`, params: { kind: 'approval', prompt_id: promptId, execution_generation: 3, command: 'rm' } })),
+    /** A shared-clarify prompt card (`clarify.request`). */
+    shared: (promptId = 'c1') =>
+      put(base({ id: `prompt:${promptId}`, kind: 'clarify', method: 'clarify', params: { kind: 'clarify', prompt_id: promptId, execution_generation: 3, question: 'q?' } })),
     status: (id = 'srq-1') => model.requests.find((r) => r.id === id)?.status,
   };
 }
 
+const refused = (reason: string) => new RpcError(reason, 4001, { reason });
+
 test('result builders match the wire contract exactly', () => {
-  expect(approvalResult('once')).toEqual({ choice: 'once' });
-  expect(clarifySingleResult('')).toEqual({ answers: { single: '' } });
   expect(clarifySkipAllResult()).toEqual({});
   expect('answers' in clarifySkipAllResult()).toBe(false);
   expect(valueResult('v')).toEqual({ value: 'v' });
 });
 
-describe('approve', () => {
-  it('0.21.5: responds {choice} through the registry, optimistic, no RPC, never `all`', async () => {
+describe('approve (approval.respond)', () => {
+  it("sends exactly the four keys with the card's generation; resolved → answered", async () => {
     const h = harness();
-    expect(await h.r.approve(h.card({}), 'once')).toEqual({ ok: true });
-    expect(h.respond).toHaveBeenCalledWith('srq-1', { choice: 'once' });
-    expect(h.actions).toEqual([{ type: 'request.answered', id: 'srq-1', resolution: 'once' }]);
+    h.reply('approval.respond', { status: 'resolved', prompt_id: 'p1' });
+    expect(await h.r.approve(h.approval(), 'once')).toEqual({ ok: true });
+    expect(h.calls).toEqual([
+      { method: 'approval.respond', params: { session_id: 'live-1', execution_generation: 3, prompt_id: 'p1', choice: 'once' } },
+    ]);
+    expect(h.actions).toEqual([
+      { type: 'request.answering', id: 'prompt:p1' },
+      { type: 'request.answered', id: 'prompt:p1', resolution: 'once' },
+    ]);
+    expect(h.respond).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['already_resolved', { status: 'already_resolved', prompt_id: 'p1' }],
+    ['stale_generation', refused('stale_generation')],
+  ])('%s → the card closes as no longer open', async (_name, reply) => {
+    const h = harness();
+    h.reply('approval.respond', reply);
+    expect(await h.r.approve(h.approval(), 'once')).toEqual({ ok: true });
+    expect(h.actions.at(-1)).toEqual({ type: 'request.cancelled', id: 'prompt:p1', reason: 'settled' });
+  });
+  it('any other failure re-arms the card with the message', async () => {
+    const h = harness();
+    h.reply('approval.respond', new RpcError('socket closed', -1));
+    expect(await h.r.approve(h.approval(), 'once')).toEqual({ ok: false, message: 'socket closed' });
+    expect(h.actions.at(-1)).toEqual({ type: 'request.failed', id: 'prompt:p1' });
+  });
+  it('no live session → nothing sent, card open', async () => {
+    const h = harness();
+    h.disconnect();
+    expect(await h.r.approve(h.approval(), 'once')).toEqual({ ok: false, message: 'Not connected.' });
     expect(h.calls).toHaveLength(0);
+    expect(h.status('prompt:p1')).toBe('pending');
   });
-  it('0.21.5: unknown id in the registry → card closed, error outcome', async () => {
-    const h = harness(false);
-    expect(await h.r.approve(h.card({}), 'deny')).toEqual({ ok: false, message: 'This request is no longer open.' });
-    expect(h.actions).toEqual([{ type: 'request.cancelled', id: 'srq-1', reason: 'session_closed' }]);
-  });
-  it('an answer that reached no socket keeps the card open', () => {
+  it('an answer that reached no socket keeps a server-request card open', () => {
     const h = harness(false, true);
     expect(h.r.value(h.card({ kind: 'secure-entry', method: 'secret' }), 'v')).toEqual({ ok: false, message: 'Not connected.' });
     expect(h.actions).toEqual([]);
     expect(h.status()).toBe('pending');
   });
+  it('an unknown server request id → card closed, error outcome', () => {
+    const h = harness(false);
+    expect(h.r.value(h.card({ kind: 'secure-entry', method: 'sudo' }), 'v')).toEqual({ ok: false, message: 'This request is no longer open.' });
+    expect(h.actions).toEqual([{ type: 'request.cancelled', id: 'srq-1', reason: 'session_closed' }]);
+  });
   it('a settled card is not answered twice (double tap)', async () => {
     const h = harness();
-    await h.r.approve(h.card({ status: 'answered' }), 'once');
-    expect(h.respond).not.toHaveBeenCalled();
-  });
-  it('legacy: approval.respond {session_id, choice}; resolved>0 answers, 0 closes', async () => {
-    const h = harness();
-    h.reply('approval.respond', { resolved: 1 }, { resolved: 0 });
-    await h.r.approve(h.card({ id: 'legacy:1', legacy: true }), 'deny');
-    await h.r.approve(h.card({ id: 'legacy:2', legacy: true }), 'once');
-    expect(h.calls).toEqual([
-      { method: 'approval.respond', params: { session_id: 'live-1', choice: 'deny' } },
-      { method: 'approval.respond', params: { session_id: 'live-1', choice: 'once' } },
-    ]);
-    expect(h.actions).toEqual([
-      { type: 'request.answering', id: 'legacy:1' },
-      { type: 'request.answered', id: 'legacy:1', resolution: 'deny' },
-      { type: 'request.answering', id: 'legacy:2' },
-      { type: 'request.cancelled', id: 'legacy:2', reason: 'resolved' },
-    ]);
-  });
-  it('legacy: RPC failure re-arms the card', async () => {
-    const h = harness();
-    h.reply('approval.respond', new RpcError('socket closed', -1));
-    expect(await h.r.approve(h.card({ id: 'legacy:1', legacy: true }), 'once')).toEqual({ ok: false, message: 'socket closed' });
-    expect(h.actions.at(-1)).toEqual({ type: 'request.failed', id: 'legacy:1' });
-  });
-  it('answer again after re-delivery goes through the registry again (Review Focus 2)', async () => {
-    const h = harness();
-    await h.r.approve(h.card({}), 'once');
-    await h.r.approve(h.card({ status: 'pending' }), 'once'); // re-delivered: pending again in the store
-    expect(h.respond).toHaveBeenCalledTimes(2);
+    await h.r.approve(h.card({ id: 'prompt:p1', status: 'answered' }), 'once');
+    expect(h.calls).toHaveLength(0);
   });
 });
 
 describe('clarify', () => {
-  it('single: {answer}, never clarify.lock; "" is a skip; multi-select joins as a JSON array string', () => {
+  const one = (qid: string) => ({ questions: [{ qid, question: 'Which?' }] });
+  it('a one-question batch answers its server request with {answers:{qid}}; "" skips; multi-select is a JSON array string', async () => {
     const h = harness();
-    h.r.clarifySingle(h.clarify(), 'Blue');
-    h.r.clarifySingle(h.clarify({ id: 'srq-2' }), '');
-    h.r.clarifySingle(h.clarify({ id: 'srq-3' }), ['A', 'C']);
+    await h.r.clarifySingle(h.clarify({ params: one('q0') }), 'Blue');
+    await h.r.clarifySingle(h.clarify({ id: 'srq-2', params: one('q0') }), '');
+    await h.r.clarifySingle(h.clarify({ id: 'srq-3', params: one('q7') }), ['A', 'C']);
     expect(h.respond.mock.calls).toEqual([
-      ['srq-1', { answers: { single: 'Blue' } }],
-      ['srq-2', { answers: { single: '' } }],
-      ['srq-3', { answers: { single: '["A","C"]' } }],
+      ['srq-1', { answers: { q0: 'Blue' } }],
+      ['srq-2', { answers: { q0: '' } }],
+      ['srq-3', { answers: { q7: '["A","C"]' } }],
     ]);
     expect(h.calls).toHaveLength(0);
     expect(h.actions).toEqual([
@@ -135,6 +142,25 @@ describe('clarify', () => {
       { type: 'request.answered', id: 'srq-2', skipped: true, resolution: '' },
       { type: 'request.answered', id: 'srq-3', skipped: false, resolution: 'A, C' },
     ]);
+  });
+  it('a shared clarify answers with clarify.respond', async () => {
+    const h = harness();
+    h.reply('clarify.respond', { status: 'resolved', prompt_id: 'c1' }, { status: 'resolved', prompt_id: 'c2' });
+    expect(await h.r.clarifySingle(h.shared(), ['A', 'C'])).toEqual({ ok: true });
+    expect(await h.r.clarifySkipAll(h.shared('c2'))).toEqual({ ok: true });
+    expect(h.calls).toEqual([
+      { method: 'clarify.respond', params: { session_id: 'live-1', execution_generation: 3, prompt_id: 'c1', answer: '["A","C"]' } },
+      { method: 'clarify.respond', params: { session_id: 'live-1', execution_generation: 3, prompt_id: 'c2', answer: '' } },
+    ]);
+    expect(h.actions).toContainEqual({ type: 'request.answered', id: 'prompt:c1', skipped: false, resolution: 'A, C' });
+    expect(h.actions).toContainEqual({ type: 'request.answered', id: 'prompt:c2', skipped: true, resolution: '' });
+    expect(h.respond).not.toHaveBeenCalled();
+  });
+  it('a shared clarify that already ended closes as no longer open', async () => {
+    const h = harness();
+    h.reply('clarify.respond', refused('stale_generation'));
+    expect(await h.r.clarifySingle(h.shared(), 'x')).toEqual({ ok: true });
+    expect(h.actions.at(-1)).toEqual({ type: 'request.cancelled', id: 'prompt:c1', reason: 'settled' });
   });
   it('lock: ok with remaining → locked; remaining [] → locked + answered (no response frame); resolving drops the registry entry (Preflight F11)', async () => {
     const h = harness();
@@ -211,9 +237,9 @@ describe('clarify', () => {
     ]);
     expect(h.drop).not.toHaveBeenCalled();
   });
-  it('skipAll responds with no answers (cancel-all)', () => {
+  it('skipAll responds with no answers (cancel-all)', async () => {
     const h = harness();
-    expect(h.r.clarifySkipAll(h.clarify())).toEqual({ ok: true });
+    expect(await h.r.clarifySkipAll(h.clarify())).toEqual({ ok: true });
     expect(h.respond).toHaveBeenCalledWith('srq-1', {});
     expect(h.actions).toEqual([{ type: 'request.answered', id: 'srq-1', skipped: true }]);
   });
@@ -237,33 +263,24 @@ describe('value (sudo/secret)', () => {
 });
 
 // Final review m1: a second press whose handler still holds the card from an older render (still
-// `pending`) must not send a second frame. On the legacy path a second approval.respond would resolve
-// the NEXT queued approval with a choice the user never reviewed.
+// `pending`) must not send a second answer.
 describe('answers guard on the store, not the rendered card (m1)', () => {
-  it('0.21.5 approve: two synchronous taps on one render send one response frame', async () => {
+  it('approve: two synchronous taps send one approval.respond', async () => {
     const h = harness();
-    const rendered = h.card({});
-    await Promise.all([h.r.approve(rendered, 'once'), h.r.approve(rendered, 'once')]);
-    expect(h.respond).toHaveBeenCalledTimes(1);
-    expect(h.status()).toBe('answered');
-  });
-  it('legacy approve: two synchronous taps send one approval.respond', async () => {
-    const h = harness();
-    h.reply('approval.respond', { resolved: 1 }, { resolved: 1 });
-    const rendered = h.card({ id: 'legacy:1', legacy: true });
-    const second = h.card({ id: 'legacy:2', legacy: true }); // next in the FIFO queue
+    h.reply('approval.respond', { status: 'resolved', prompt_id: 'p1' });
+    const rendered = h.approval();
     await Promise.all([h.r.approve(rendered, 'once'), h.r.approve(rendered, 'once')]);
     expect(h.calls).toHaveLength(1);
-    expect(h.status('legacy:2')).toBe(second.status); // untouched
+    expect(h.status('prompt:p1')).toBe('answered');
   });
-  it('clarify single, skip all and value: a second synchronous answer sends nothing', () => {
+  it('clarify single, skip all and value: a second synchronous answer sends nothing', async () => {
     const h = harness();
-    const single = h.clarify({ id: 'c1' });
-    h.r.clarifySingle(single, 'Blue');
-    h.r.clarifySingle(single, 'Red');
+    const single = h.clarify({ id: 'c1', params: { questions: [{ qid: 'q0', question: '?' }] } });
+    void h.r.clarifySingle(single, 'Blue');
+    void h.r.clarifySingle(single, 'Red');
     const batch = h.clarify({ id: 'c2' });
-    h.r.clarifySkipAll(batch);
-    h.r.clarifySkipAll(batch);
+    void h.r.clarifySkipAll(batch);
+    void h.r.clarifySkipAll(batch);
     const secret = h.card({ id: 's1', kind: 'secure-entry', method: 'secret' });
     h.r.value(secret, 'v');
     h.r.value(secret, 'v');

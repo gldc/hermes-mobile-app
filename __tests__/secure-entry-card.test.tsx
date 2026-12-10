@@ -15,7 +15,7 @@ jest.mock('react-native/Libraries/Utilities/useWindowDimensions', () => ({
 const SECRET = 'sk-live-DO-NOT-LEAK-4242';
 const T0 = 1_700_000_000_000;
 const secret = (over: Partial<RequestCardState> = {}): RequestCardState => ({
-  id: 'srq-s', kind: 'secure-entry', method: 'secret', status: 'pending', legacy: false, receivedAt: T0, anchorKey: null,
+  id: 'srq-s', kind: 'secure-entry', method: 'secret', status: 'pending', receivedAt: T0, anchorKey: null,
   params: { session_id: 's', env_var: 'OPENWEATHER_API_KEY', prompt: 'Your OpenWeather API key', metadata: { skill_name: 'weather' } },
   ...over,
 });

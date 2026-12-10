@@ -31,18 +31,19 @@ function setup() {
 }
 
 describe('request router', () => {
-  it.each(['approval', 'clarify', 'sudo', 'secret'])('accepts %s: card + registry, no wire answer', (method) => {
+  it.each(['clarify', 'sudo', 'secret'])('accepts %s: card + registry, no wire answer', (method) => {
     const { store, registry, router } = setup();
     const { req, wire } = srq('srq-1', method, { session_id: 's' });
     expect(router.handleRequest(req)).toBe(true);
     expect(wire).toEqual([]);
-    expect(store.getState().requests[0]).toMatchObject({ id: 'srq-1', method, legacy: false, receivedAt: 42, anchorKey: 'i7', status: 'pending' });
+    expect(store.getState().requests[0]).toMatchObject({ id: 'srq-1', method, receivedAt: 42, anchorKey: 'i7', status: 'pending' });
     expect(registry.respond('srq-1', { x: 1 })).toBe(true);
   });
 
   it('declines desktop-only methods (the channel then answers -32601) and makes no card', () => {
     const { store, router } = setup();
-    for (const m of ['terminal.read', 'preview.read', 'preview.act', 'window.read', 'tour', 'display.install.sudo']) {
+    // `approval` is an event at v1.0.0, never a server request.
+    for (const m of ['approval', 'terminal.read', 'preview.read', 'preview.act', 'window.read', 'tour', 'display.install.sudo']) {
       expect(router.handleRequest(srq(`srq-${m}`, m).req)).toBe(false);
     }
     expect(store.getState().requests).toEqual([]);
@@ -64,17 +65,17 @@ describe('request router', () => {
 
   it('onNewCard fires once per id with the replayed flag; a re-delivery is an update', () => {
     const { store, router, newCards } = setup();
-    router.handleRequest(srq('srq-1', 'approval').req);
-    router.handleRequest(srq('srq-1', 'approval', {}, true).req);
+    router.handleRequest(srq('srq-1', 'sudo').req);
+    router.handleRequest(srq('srq-1', 'sudo', {}, true).req);
     expect(newCards).toEqual([['srq-1', false]]);
     expect(store.getState().requests).toHaveLength(1);
   });
 
   it('request.cancel → cancelled with reason; unknown reason → session_closed; consumed', () => {
     const { store, registry, router } = setup();
-    router.handleRequest(srq('a', 'approval').req);
+    router.handleRequest(srq('a', 'sudo').req);
     router.handleRequest(srq('b', 'clarify').req);
-    expect(router.handleEvent({ type: 'request.cancel', payload: { id: 'a', method: 'approval', reason: 'timeout' } })).toBe(true);
+    expect(router.handleEvent({ type: 'request.cancel', payload: { id: 'a', method: 'sudo', reason: 'timeout' } })).toBe(true);
     router.handleEvent({ type: 'request.cancel', payload: { id: 'b', method: 'clarify', reason: 'weird' } });
     expect(store.getState().requests.map((r) => [r.id, r.status, r.cancelReason])).toEqual([
       ['a', 'cancelled', 'timeout'],
@@ -83,20 +84,68 @@ describe('request router', () => {
     expect(registry.respond('a', {})).toBe(false);
   });
 
-  it('legacy approval.request → legacy:<n> cards in arrival order; undisplayable payloads are consumed but dropped', () => {
-    const { store, router } = setup();
-    expect(router.handleEvent({ type: 'approval.request', payload: { command: 'rm -rf a' } })).toBe(true);
-    expect(router.handleEvent({ type: 'approval.request', payload: { command: '', description: '' } })).toBe(true);
-    router.handleEvent({ type: 'approval.request', payload: { description: 'danger' } });
-    expect(store.getState().requests.map((r) => [r.id, r.legacy, r.kind])).toEqual([
-      ['legacy:1', true, 'approval'],
-      ['legacy:2', true, 'approval'],
-    ]);
-  });
-
   it('other events are not consumed', () => {
     const { router } = setup();
     expect(router.handleEvent({ type: 'message.delta', payload: { text: 'x' } })).toBe(false);
+  });
+});
+
+const approvalPrompt = (over: Record<string, unknown> = {}) => ({
+  kind: 'approval' as const, prompt_id: 'p1', execution_generation: 2, command: 'rm -rf a', description: 'delete', choices: ['once', 'deny'], timeout_s: 300, ...over,
+});
+const clarifyPrompt = { kind: 'clarify' as const, prompt_id: 'p2', execution_generation: 2, question: 'Colour?', choices: ['red'], multi_select: false };
+
+describe('prompt events (v1.0.0 approvals and shared clarify)', () => {
+  it('approval.request and clarify.request become prompt:<id> cards that keep the payload', () => {
+    const { store, router, newCards } = setup();
+    expect(router.handleEvent({ type: 'approval.request', payload: approvalPrompt() })).toBe(true);
+    expect(router.handleEvent({ type: 'clarify.request', payload: clarifyPrompt })).toBe(true);
+    expect(store.getState().requests).toEqual([
+      expect.objectContaining({ id: 'prompt:p1', kind: 'approval', method: 'approval', status: 'pending', params: approvalPrompt(), anchorKey: 'i7' }),
+      expect.objectContaining({ id: 'prompt:p2', kind: 'clarify', method: 'clarify', status: 'pending', params: clarifyPrompt }),
+    ]);
+    expect(newCards).toEqual([['prompt:p1', false], ['prompt:p2', false]]);
+  });
+
+  it('a payload without prompt_id or generation is consumed but makes no card', () => {
+    const { store, router } = setup();
+    expect(router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ prompt_id: '' }) })).toBe(true);
+    expect(router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ execution_generation: undefined }) })).toBe(true);
+    expect(router.handleEvent({ type: 'clarify.request', payload: null })).toBe(true);
+    expect(store.getState().requests).toEqual([]);
+  });
+
+  it('a repeated event never re-opens a card (replay delivers answered prompts again)', () => {
+    const { store, router, newCards } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt() });
+    store.dispatch({ type: 'request.answered', id: 'prompt:p1', resolution: 'once' });
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt(), replayed: true });
+    expect(store.getState().requests.map((r) => r.status)).toEqual(['answered']);
+    expect(newCards).toHaveLength(1);
+  });
+
+  it('receivePrompts (session.resume prompts[]) adds missing cards and re-arms listed ones, without a haptic', () => {
+    const { store, router, newCards } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt() });
+    store.dispatch({ type: 'request.answering', id: 'prompt:p1' });
+    router.receivePrompts([approvalPrompt(), clarifyPrompt]);
+    expect(store.getState().requests.map((r) => [r.id, r.status])).toEqual([['prompt:p1', 'pending'], ['prompt:p2', 'pending']]);
+    expect(newCards).toEqual([['prompt:p1', false], ['prompt:p2', true]]);
+  });
+
+  it.each(['approval.settled', 'clarify.settled'])('%s closes a pending card as no longer open', (type) => {
+    const { store, router } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt() });
+    expect(router.handleEvent({ type, payload: { prompt_id: 'p1', execution_generation: 2 } })).toBe(true);
+    expect(store.getState().requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'settled' });
+  });
+
+  it('settled leaves a card we are answering to the RPC result', () => {
+    const { store, router } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt() });
+    store.dispatch({ type: 'request.answering', id: 'prompt:p1' });
+    router.handleEvent({ type: 'approval.settled', payload: { prompt_id: 'p1', execution_generation: 2 } });
+    expect(store.getState().requests[0].status).toBe('answering');
   });
 });
 
@@ -110,7 +159,6 @@ describe('shouldWarn', () => {
       method: 'approval',
       params: {},
       status: 'pending',
-      legacy: false,
       receivedAt: 42,
       anchorKey: null,
       ...overrides,
@@ -143,13 +191,13 @@ describe('resilience against throwing deps', () => {
         throw new Error('boom');
       },
     });
-    const { req, wire } = srq('srq-1', 'approval');
+    const { req, wire } = srq('srq-1', 'sudo');
     expect(router.handleRequest(req)).toBe(true);
     expect(wire).toEqual([]);
     expect(store.getState().requests[0]).toMatchObject({ id: 'srq-1', anchorKey: null });
   });
 
-  it('a throwing anchorKey on the legacy approval.request path: handleEvent still returns true, card exists with anchorKey null', () => {
+  it('a throwing anchorKey on the approval.request event: handleEvent still returns true, card exists with anchorKey null', () => {
     const store = createTurnStore();
     const registry = createRequestRegistry();
     const router = createRequestRouter({
@@ -158,8 +206,8 @@ describe('resilience against throwing deps', () => {
         throw new Error('boom');
       },
     });
-    expect(router.handleEvent({ type: 'approval.request', payload: { command: 'rm -rf a' } })).toBe(true);
-    expect(store.getState().requests[0]).toMatchObject({ id: 'legacy:1', anchorKey: null });
+    expect(router.handleEvent({ type: 'approval.request', payload: approvalPrompt() })).toBe(true);
+    expect(store.getState().requests[0]).toMatchObject({ id: 'prompt:p1', anchorKey: null });
   });
 
   it('a throwing onNewCard: handleRequest still returns true and the card exists', () => {
@@ -171,7 +219,7 @@ describe('resilience against throwing deps', () => {
         throw new Error('boom');
       },
     });
-    const { req, wire } = srq('srq-1', 'approval');
+    const { req, wire } = srq('srq-1', 'sudo');
     expect(router.handleRequest(req)).toBe(true);
     expect(wire).toEqual([]);
     expect(store.getState().requests[0]).toMatchObject({ id: 'srq-1' });

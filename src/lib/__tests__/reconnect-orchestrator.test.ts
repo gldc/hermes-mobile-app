@@ -80,7 +80,7 @@ describe('sequence order', () => {
     h.results['session.resume'] = [resume({ running: false })];
     await h.orch.reconnect('close');
     expect(h.log).toEqual([
-      'dispatch:socket.lost', 'invalidate', 'mint', 'connect:ws://gw/t1', 'call:session.resume', 'live:live-1',
+      'invalidate', 'mint', 'connect:ws://gw/t1', 'call:session.resume', 'live:live-1',
       'dispatch:resume.seeded', 'history:stored-1',
     ]);
     expect(h.actions).toContainEqual({ type: 'resume.seeded', running: false });
@@ -410,7 +410,7 @@ describe('sequence order', () => {
     const h = harness();
     h.setStored(null);
     await h.orch.reconnect('close');
-    expect(h.log).toEqual(['dispatch:socket.lost', 'invalidate', 'mint', 'connect:ws://gw/t1']);
+    expect(h.log).toEqual(['invalidate', 'mint', 'connect:ws://gw/t1']);
   });
 });
 
@@ -462,7 +462,6 @@ describe('single-flight', () => {
     for (const j of joined) expect(j).toBe(s);
     expect(h.deps.mintUrl).toHaveBeenCalledTimes(1);
     expect(h.client.connect).toHaveBeenCalledTimes(1);
-    expect(h.actions).not.toContainEqual({ type: 'socket.lost' });
   });
 
   it('a trigger after the run finished starts a new run', async () => {
@@ -674,6 +673,14 @@ describe('seedFromResume', () => {
     expect(dispatched).toEqual([{ type: 'resume.seeded', running: false, openRequestIds: ['srq-a'] }]);
   });
 
+  it("hands the resume's prompts[] on before seeding, and keeps their cards open", () => {
+    const log: unknown[] = [];
+    const prompts = [{ kind: 'approval', prompt_id: 'p1', execution_generation: 1, choices: ['once', 'deny'] }];
+    const res = resume({ running: true, prompts, open_requests: [{ id: 'srq-a', method: 'clarify', params: {} }] });
+    seedFromResume(res as any, { onLiveSessionId: () => {}, onPrompts: (p) => log.push(p), dispatch: (a) => log.push(a) });
+    expect(log).toEqual([prompts, { type: 'resume.seeded', running: true, openRequestIds: ['srq-a', 'prompt:p1'] }]);
+  });
+
   it('returns false and works without onResumed (optional)', () => {
     const dispatched: TurnAction[] = [];
     const running = seedFromResume(resume({ running: false }) as any, {
@@ -696,7 +703,7 @@ describe('D1: request cards across a reconnect (card pinner wiring)', () => {
   const said = (key: string): Row => ({ key, role: 'assistant', text: key, complete: true });
   const clarifyRow = (key: string, running: boolean): Row => ({ key, role: 'tool', text: 'clarify', tool: { id: key, name: 'clarify', running } });
   const card = (status: RequestCardState['status'] = 'pending'): RequestCardState => ({
-    id: 'card', kind: 'clarify', method: 'clarify.request', params: {}, status, legacy: false, receivedAt: 0, anchorKey: 'i1',
+    id: 'card', kind: 'clarify', method: 'clarify.request', params: {}, status, receivedAt: 0, anchorKey: 'i1',
   });
 
   /** The chat screen's side: transcript mirror, turn-store cards, overrides, and the pinner forwarding. */

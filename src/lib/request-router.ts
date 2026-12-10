@@ -1,11 +1,16 @@
-// src/lib/request-router.ts — routes server→client requests and request-related events into
-// the turn store (contract §4 routing rule, spec §6.0/§6.3). Registered at client
+// src/lib/request-router.ts — routes server→client requests, session prompts and request-related
+// events into the turn store (contract §4 routing rule, spec §6.0/§6.3). Registered at client
 // construction, before the first connect(): a -32601 for a supported method is destructive
-// at 0.21.5 (approval withdrawn, clarify blanked — review M3).
-import type { GatewayEvent, ServerRequest } from '@/vendor/hermes-gateway';
-import { isLegacyApprovalEvent, readLegacyApprovalPayload } from '@/api/legacy-approval';
+// (clarify blanked — review M3).
+//
+// Two kinds of card:
+// - server requests (clarify batch, sudo, secret, vault): answered with a response frame;
+//   re-delivered by `session.resume.open_requests`; closed by `request.cancel`.
+// - session prompts (approval, shared clarify): `<kind>.request` events, answered by RPC;
+//   re-delivered by `session.resume.prompts`; closed by `<kind>.settled`.
+import type { CanonicalPendingPrompt, GatewayEvent, ServerRequest } from '@/vendor/hermes-gateway';
 import type { RequestRegistry } from './request-registry';
-import { kindForMethod, toCancelReason, type RequestCardState } from './turn-controller';
+import { kindForMethod, promptCardId, toCancelReason, type RequestCardState } from './turn-controller';
 import type { TurnStore } from './turn-store';
 
 export const VAULT_DECLINED_MESSAGE = 'not supported on mobile';
@@ -24,13 +29,14 @@ export interface RequestRouter {
   /** The ServerRequestHandler: true = accepted, false = decline (the channel then answers
    * -32601). The vault branch answers its own -32601 via `req.fail` before returning true. */
   handleRequest(req: ServerRequest): boolean;
-  /** Consumes request.cancel and the legacy approval.request event. true = consumed. */
+  /** Consumes request.cancel and the prompt events. true = consumed. */
   handleEvent(e: GatewayEvent | { type: string; payload?: unknown; replayed?: boolean }): boolean;
+  /** The prompts a `session.resume` result lists as open. */
+  receivePrompts(prompts: readonly CanonicalPendingPrompt[]): void;
 }
 
 /** Never let a dependency call escape: the vendored channel answers ANY onRequest handler
- * throw with -32603, which withdraws an approval / blanks a clarify at 0.21.5 (review M3 /
- * Review Focus 4). `fallback` is a thunk so it's only evaluated when `fn` actually throws. */
+ * throw with -32603, which blanks a clarify (review M3 / Review Focus 4). `fallback` is a thunk so it's only evaluated when `fn` actually throws. */
 function safely<T>(fn: () => T, fallback: () => T): T {
   try {
     return fn();
@@ -41,7 +47,6 @@ function safely<T>(fn: () => T, fallback: () => T): T {
 
 export function createRequestRouter(deps: RequestRouterDeps): RequestRouter {
   const now = deps.now ?? Date.now;
-  let legacyCounter = 0;
 
   function receive(card: Omit<RequestCardState, 'status'>, replayed: boolean): void {
     const existed = deps.store.getState().requests.some((r) => r.id === card.id);
@@ -51,13 +56,38 @@ export function createRequestRouter(deps: RequestRouterDeps): RequestRouter {
       try {
         if (created) deps.onNewCard?.(created, replayed);
       } catch {
-        // A UI callback must never escape: the channel would answer -32603, which withdraws
-        // an approval / blanks a clarify at 0.21.5 (review M3).
+        // A UI callback must never escape: the channel would answer -32603, which blanks a
+        // clarify (review M3).
       }
     }
   }
 
+  /** `listed`: the gateway just reported it open (resume), so an existing card is re-armed. An
+   * event never re-opens a card: a replay delivers prompts we have already answered. */
+  function receivePrompt(kind: 'approval' | 'clarify', payload: unknown, replayed: boolean, listed: boolean): void {
+    const p = (payload ?? {}) as { prompt_id?: unknown; execution_generation?: unknown };
+    if (typeof p.prompt_id !== 'string' || !p.prompt_id || typeof p.execution_generation !== 'number') return;
+    const id = promptCardId(p.prompt_id);
+    if (!listed && deps.store.getState().requests.some((r) => r.id === id)) return;
+    receive(
+      {
+        id,
+        kind,
+        method: kind,
+        params: payload,
+        receivedAt: safely(now, Date.now),
+        anchorKey: safely(deps.anchorKey, () => null),
+      },
+      replayed,
+    );
+  }
+
   return {
+    receivePrompts(prompts) {
+      for (const p of prompts) {
+        if (p?.kind === 'approval' || p?.kind === 'clarify') receivePrompt(p.kind, p, true, true);
+      }
+    },
     handleRequest(req) {
       const kind = kindForMethod(req.method);
       if (kind === null) return false; // desktop-only: channel answers -32601
@@ -67,7 +97,6 @@ export function createRequestRouter(deps: RequestRouterDeps): RequestRouter {
           kind,
           method: req.method,
           params: req.params,
-          legacy: false,
           receivedAt: safely(now, Date.now),
           anchorKey: safely(deps.anchorKey, () => null),
         },
@@ -90,22 +119,13 @@ export function createRequestRouter(deps: RequestRouterDeps): RequestRouter {
         }
         return true;
       }
-      if (isLegacyApprovalEvent(e)) {
-        const payload = readLegacyApprovalPayload(e.payload);
-        if (payload) {
-          receive(
-            {
-              id: `legacy:${++legacyCounter}`,
-              kind: 'approval',
-              method: 'approval',
-              params: payload,
-              legacy: true,
-              receivedAt: safely(now, Date.now),
-              anchorKey: safely(deps.anchorKey, () => null),
-            },
-            e.replayed === true,
-          );
-        }
+      if (e.type === 'approval.request' || e.type === 'clarify.request') {
+        receivePrompt(e.type === 'approval.request' ? 'approval' : 'clarify', e.payload, e.replayed === true, false);
+        return true;
+      }
+      if (e.type === 'approval.settled' || e.type === 'clarify.settled') {
+        const p = (e.payload ?? {}) as { prompt_id?: unknown };
+        if (typeof p.prompt_id === 'string') deps.store.dispatch({ type: 'request.settled', id: promptCardId(p.prompt_id) });
         return true;
       }
       return false;

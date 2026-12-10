@@ -43,7 +43,13 @@ const REASON_TEXT: Record<string, string> = {
 
 /** The methods this app calls that the v1.0.0 session authority shapes differently from the
  * legacy gateway: for these the canonical contract wins. */
-type Canonical = 'session.create' | 'session.resume';
+type Canonical =
+  | 'session.create'
+  | 'session.resume'
+  | 'prompt.submit'
+  | 'approval.respond'
+  | 'clarify.respond'
+  | 'clarify.lock';
 export type GatewayRpcMethods = Omit<RpcMethods, Canonical> & Pick<CanonicalRpcMethods, Canonical>;
 
 export interface GatewayClientDeps {

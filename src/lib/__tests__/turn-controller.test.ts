@@ -16,7 +16,7 @@ import {
 
 const run = (actions: TurnAction[], from: TurnModel = initialTurnModel()) => actions.reduce(reduceTurn, from);
 const card = (over: Partial<Omit<RequestCardState, 'status'>> = {}): Omit<RequestCardState, 'status'> => ({
-  id: 'srq-1', kind: 'approval', method: 'approval', params: { command: 'rm' }, legacy: false,
+  id: 'srq-1', kind: 'approval', method: 'approval', params: { command: 'rm' },
   receivedAt: 1000, anchorKey: 'i3', ...over,
 });
 
@@ -52,9 +52,6 @@ describe('turn state (spec §5.1)', () => {
   it('resume.seeded running keeps an in-flight stop as stopping', () => {
     expect(run([{ type: 'event.message.start', replayed: false }, { type: 'stop.sent' }, { type: 'resume.seeded', running: true }]).turn).toBe('stopping');
   });
-  it('socket.lost keeps the turn state (NOT forced idle — replaces PR #22 setStreaming(false))', () => {
-    expect(run([{ type: 'event.message.start', replayed: false }, { type: 'socket.lost' }]).turn).toBe('streaming');
-  });
   it('submit while not idle is a no-op (the composer never sends a plain submit mid-turn)', () => {
     const m = run([{ type: 'event.message.start', replayed: false }]);
     expect(reduceTurn(m, { type: 'submit.sent' })).toBe(m);
@@ -75,6 +72,14 @@ describe('event → action', () => {
     expect(turnActionFor({ type: 'message.complete', payload: { status: 'error' } })).toEqual({ type: 'event.message.complete', status: 'error', replayed: false });
     expect(turnActionFor({ type: 'error', payload: { message: 'x' } })).toEqual({ type: 'event.error', replayed: false });
     expect(turnActionFor({ type: 'message.delta' })).toBeNull();
+  });
+  it("message.complete carries the frame's execution generation", () => {
+    expect(turnActionFor({ type: 'message.complete', payload: {}, execution_generation: 4 })).toEqual({
+      type: 'event.message.complete', status: 'complete', replayed: false, generation: 4,
+    });
+  });
+  it('approval is not a server request method any more', () => {
+    expect(kindForMethod('approval')).toBeNull();
   });
   it('completeStatus defaults to complete for absent/unknown values', () => {
     expect(completeStatus(undefined)).toBe('complete');
@@ -136,19 +141,49 @@ describe('request cards (spec §6.0)', () => {
     const m = initialTurnModel();
     expect(reduceTurn(m, { type: 'request.cancelled', id: 'nope', reason: 'timeout' })).toBe(m);
   });
-  it('turn end and socket loss close only LEGACY open cards', () => {
+  const prompt = (id: string, generation: number) => card({ id: `prompt:${id}`, params: { prompt_id: id, execution_generation: generation } });
+  it('turn end closes the pending prompt cards of that generation or older, never newer ones or server requests', () => {
     const m = run([
-      { type: 'request.received', card: card({ id: 'legacy:1', legacy: true }) },
+      { type: 'request.received', card: prompt('old', 1) },
+      { type: 'request.received', card: prompt('now', 2) },
+      { type: 'request.received', card: prompt('next', 3) },
       { type: 'request.received', card: card({ id: 'srq-2' }) },
     ]);
-    const done = reduceTurn(m, { type: 'event.message.complete', status: 'interrupted', replayed: false });
+    const done = reduceTurn(m, { type: 'event.message.complete', status: 'complete', replayed: false, generation: 2 });
     expect(done.requests.map((r) => [r.id, r.status, r.cancelReason])).toEqual([
-      ['legacy:1', 'cancelled', 'interrupted'],
+      ['prompt:old', 'cancelled', 'settled'],
+      ['prompt:now', 'cancelled', 'settled'],
+      ['prompt:next', 'pending', undefined],
       ['srq-2', 'pending', undefined],
     ]);
-    expect(reduceTurn(m, { type: 'socket.lost' }).requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'session_closed' });
+    const stopped = reduceTurn(m, { type: 'event.message.complete', status: 'interrupted', replayed: false, generation: 1 });
+    expect(stopped.requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'interrupted' });
+    const unknown = reduceTurn(m, { type: 'event.message.complete', status: 'complete', replayed: false });
+    expect(unknown.requests).toBe(m.requests);
   });
-  it('resume.seeded running:false closes every open NON-legacy card as session_closed (review I2)', () => {
+  it('resume.seeded closes a prompt card the resume no longer lists, even while the turn runs', () => {
+    const m = run([
+      { type: 'request.received', card: prompt('kept', 1) },
+      { type: 'request.received', card: prompt('gone', 1) },
+      { type: 'request.received', card: card({ id: 'srq-server' }) },
+      { type: 'resume.seeded', running: true, openRequestIds: ['prompt:kept'] },
+    ]);
+    expect(m.requests.map((r) => [r.id, r.status, r.cancelReason])).toEqual([
+      ['prompt:kept', 'pending', undefined],
+      ['prompt:gone', 'cancelled', 'settled'],
+      ['srq-server', 'pending', undefined],
+    ]);
+    expect(cancelLabel('settled')).toBe('No longer open');
+  });
+  it('request.settled closes only a pending card', () => {
+    const m = run([
+      { type: 'request.received', card: prompt('a', 1) },
+      { type: 'request.answering', id: 'prompt:a' },
+      { type: 'request.settled', id: 'prompt:a' },
+    ]);
+    expect(m.requests[0].status).toBe('answering');
+  });
+  it('resume.seeded running:false closes every open server-request card as session_closed (review I2)', () => {
     let m = run([
       { type: 'request.received', card: card({ id: 'srq-pending' }) },
       { type: 'request.received', card: card({ id: 'srq-answering', kind: 'clarify', method: 'clarify' }) },
@@ -157,7 +192,6 @@ describe('request cards (spec §6.0)', () => {
       { type: 'request.answered', id: 'srq-answered', resolution: 'once' },
       { type: 'request.received', card: card({ id: 'srq-timeout' }) },
       { type: 'request.cancelled', id: 'srq-timeout', reason: 'timeout' },
-      { type: 'request.received', card: card({ id: 'legacy:1', legacy: true }) },
     ]);
     m = reduceTurn(m, { type: 'resume.seeded', running: false });
     expect(m.turn).toBe('idle');
@@ -166,7 +200,6 @@ describe('request cards (spec §6.0)', () => {
       ['srq-answering', 'cancelled', 'session_closed', undefined],
       ['srq-answered', 'answered', undefined, 'once'], // settled: untouched
       ['srq-timeout', 'cancelled', 'timeout', undefined], // settled: reason kept
-      ['legacy:1', 'pending', undefined, undefined], // legacy: socket.lost's job, not this rule
     ]);
     expect(cancelLabel(m.requests[0].cancelReason!)).toBe('Closed');
   });
@@ -203,7 +236,7 @@ describe('request cards (spec §6.0)', () => {
 
 describe('kindForMethod', () => {
   it.each([
-    ['approval', 'approval'], ['clarify', 'clarify'], ['sudo', 'secure-entry'], ['secret', 'secure-entry'],
+    ['approval', null], ['clarify', 'clarify'], ['sudo', 'secure-entry'], ['secret', 'secure-entry'],
     ['vault.unlock_prompt', 'vault-declined'], ['vault.save_login', 'vault-declined'], ['vault.code', 'vault-declined'],
     ['terminal.read', null], ['preview.read', null], ['preview.act', null], ['window.read', null], ['tour', null],
     ['display.install.sudo', null], ['something.new', null],
