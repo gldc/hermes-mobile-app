@@ -10,7 +10,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { createChatTransport, type ChatTransport } from '@/api/chat-transport';
 import { RpcError, makeNativeSocket, type GatewayClient, type GatewayRpcMethods } from '@/api/gatewayClient';
 import { getModelInfo } from '@/api/models';
-import { clearStartedDraft, setStartedDraft } from '@/draft-chat-store';
+import { closeDraftScreen, openDraftScreen, setStartedDraft } from '@/draft-chat-store';
 import { clearSessionMcpTarget, createSessionMcpTarget, publishSessionMcpTarget } from '@/session-mcp-store';
 import { setSessionModelTarget } from '@/session-model-store';
 import { switchSessionModel, type SwitchOutcome } from '@/api/sessionModel';
@@ -177,7 +177,6 @@ export default function ChatScreen() {
   const orchestratorRef = useRef<ReconnectOrchestrator | null>(null);
   const liveIdRef = useRef<string | null>(null); // gateway (live) session handle
   const storedIdRef = useRef<string | null>(null); // persistent id, survives reconnects
-  const startedDraftRef = useRef<string | null>(null); // session a /chat/new minted (draft-chat-store)
   const cancelledRef = useRef(false);
   // Profile target captured at mount — keeps create/resume/history consistent
   // for this chat even if the user switches profiles elsewhere mid-session.
@@ -583,6 +582,7 @@ export default function ChatScreen() {
       onNewCard: (card, replayed) => handlersRef.current?.onNewCard(card, replayed),
     });
     transportRef.current = t;
+    openDraftScreen(t); // the transport identifies this screen in draft-chat-store
     registryRef.current = t.registry;
     orchestratorRef.current = t.orchestrator;
     setTurn(t.store.getState());
@@ -632,7 +632,7 @@ export default function ChatScreen() {
     });
     return () => {
       cancelledRef.current = true;
-      clearStartedDraft(startedDraftRef.current);
+      closeDraftScreen(t);
       sub.remove();
       unsubStore();
       t.dispose(); // orchestrator first, then the socket — no reconnect on unmount
@@ -812,10 +812,7 @@ export default function ChatScreen() {
         if (created.stored_session_id) storedIdRef.current = created.stored_session_id;
         // The URL stays /chat/new (the transport is keyed on it), so tell the sidebar this draft
         // has started: New chat must open a fresh one, and its Recents row is this screen.
-        if (id === 'new' && created.stored_session_id) {
-          startedDraftRef.current = created.stored_session_id;
-          setStartedDraft(created.stored_session_id);
-        }
+        if (id === 'new' && created.stored_session_id) setStartedDraft(t, created.stored_session_id);
         // Best-effort: bind this device to the new session so session-stop push
         // hooks can target it. Never block the send flow on the claim.
         const liveId = created.session_id;
