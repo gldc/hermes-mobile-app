@@ -11,8 +11,7 @@ import {
   turnActionFor,
   type RequestCardState,
   type TurnAction,
-  type TurnModel,
-} from '../turn-controller';
+  type TurnModel, turnErrorText } from '../turn-controller';
 
 const run = (actions: TurnAction[], from: TurnModel = initialTurnModel()) => actions.reduce(reduceTurn, from);
 const card = (over: Partial<Omit<RequestCardState, 'status'>> = {}): Omit<RequestCardState, 'status'> => ({
@@ -266,4 +265,19 @@ describe('mergeRequestRows', () => {
     ];
     expect(mergeRequestRows([] as { key: string }[], cards).map((r) => (r.kind === 'item' ? r.item.key : r.card.id))).toEqual(['settled', 'open']);
   });
+});
+
+describe('turnErrorText', () => {
+  it('uses the explanation the gateway classified', () => {
+    expect(turnErrorText({ status: 'error', text: 'The provider rejected the key.', error_surface: { layer: 'provider' } })).toBe(
+      'The provider rejected the key.',
+    );
+  });
+
+  it.each([undefined, { status: 'error', text: 'partial reply' }, { status: 'error', error_surface: {} }])(
+    'falls back for %j',
+    (payload) => {
+      expect(turnErrorText(payload)).toBe('The turn failed.');
+    },
+  );
 });

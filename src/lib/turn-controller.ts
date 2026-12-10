@@ -215,6 +215,13 @@ export function completeStatus(payload: unknown): CompleteStatus {
   return s === 'error' || s === 'interrupted' ? s : 'complete';
 }
 
+/** What to show for a failed turn: the gateway's explanation arrives as the reply `text`,
+ * marked by `error_surface`; without that mark `text` is partial output. */
+export function turnErrorText(payload: unknown): string {
+  const p = payload as { text?: unknown; error_surface?: unknown } | null | undefined;
+  return p?.error_surface && typeof p.text === 'string' && p.text ? p.text : 'The turn failed.';
+}
+
 /** The turn-state action a gateway event implies, or null. */
 export function turnActionFor(e: { type: string; payload?: unknown; replayed?: boolean; execution_generation?: unknown }): TurnAction | null {
   const replayed = e.replayed === true;

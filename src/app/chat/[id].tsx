@@ -52,8 +52,8 @@ import type { RequestRegistry } from '@/lib/request-registry';
 import { shouldWarn } from '@/lib/request-router';
 import { newSessionParams } from '@/lib/session-state';
 import { provenanceForCard, type SkillsLookup } from '@/lib/secure-entry';
-import { emptyBatch, finalizeBatch, reduceSubagentEvent } from '@/lib/subagent-progress';
-import { parseTodoList } from '@/lib/todo';
+import { sealSubagentCards, withSubagentEvent, withTodo } from '@/lib/live-cards';
+import { parseTodoList, type TodoItem } from '@/lib/todo';
 import { deniedSummary, toolOutcome } from '@/lib/tool-outcome';
 import { shouldReconnect } from '@/lib/reconnect';
 import {
@@ -70,6 +70,7 @@ import { createSubmitter, type Submit } from '@/lib/submit';
 import { completionEffects, createTurnCommands, restoreSteerText, type TurnCommands } from '@/lib/turn-commands';
 import {
   completeStatus,
+  turnErrorText,
   composerMode,
   initialTurnModel,
   mergeRequestRows,
@@ -183,11 +184,11 @@ export default function ChatScreen() {
   // for this chat even if the user switches profiles elsewhere mid-session.
   const profileRef = useRef<string | null>(getProfileState().selected);
   const keyCounter = useRef(0);
-  const activeSubagentKeyRef = useRef<string | null>(null);
-  const todoKeyRef = useRef<string | null>(null);
+  const todoRef = useRef<TodoItem[] | null>(null);
   // Latest render's handlers, read by the transport's long-lived callbacks.
   const handlersRef = useRef<{
     applyEvent: (e: GatewayEvent) => void;
+    applyTodo: (state: { todos?: unknown } | null | undefined) => void;
     loadHistory: (storedId: string) => Promise<void>;
     onPhase: (p: ReconnectPhase) => void;
     onNewCard: (card: RequestCardState, replayed: boolean) => void;
@@ -396,62 +397,30 @@ export default function ChatScreen() {
     });
   }
 
-  /** Reduce a `subagent.*` event into the active batch item (create one if the
-   * last batch finalized / none exists). */
   function handleSubagentEvent(e: GatewayEvent) {
     const ts = Date.now();
     const sub = { type: e.type, payload: e.payload as Record<string, unknown> | undefined };
-    updateItems((prev) => {
-      const k = activeSubagentKeyRef.current;
-      const idx = k ? prev.findIndex((it) => it.key === k) : -1;
-      if (idx >= 0 && prev[idx].subagent && !prev[idx].subagent!.finalized) {
-        const next = [...prev];
-        next[idx] = { ...prev[idx], subagent: reduceSubagentEvent(prev[idx].subagent!, sub, ts) };
-        return next;
-      }
-      const key = nextKey();
-      activeSubagentKeyRef.current = key;
-      return [...prev, { key, role: 'subagent', text: '', subagent: reduceSubagentEvent(emptyBatch(), sub, ts) }];
-    });
+    updateItems((prev) => withSubagentEvent(prev, sub, ts, nextKey));
     if (e.type === 'subagent.complete' && !e.replayed) {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     }
   }
 
-  /** Turn ended / interrupted: stop any still-running subagents and seal the card. */
-  function finalizeSubagents() {
-    const k = activeSubagentKeyRef.current;
-    if (!k) return;
-    activeSubagentKeyRef.current = null;
-    updateItems((prev) => prev.map((it) => (it.key === k && it.subagent ? { ...it, subagent: finalizeBatch(it.subagent) } : it)));
-  }
-
-  /** Update (or create) the single todo card from a `todo` tool.complete.
-   * Returns false when the payload carried no list (e.g. an internal tool_error),
-   * so the caller can surface the failure instead of dropping it silently. */
-  function upsertTodo(payload: any): boolean {
-    const list = parseTodoList(payload);
-    if (list === null) return false;
-    updateItems((prev) => {
-      const k = todoKeyRef.current;
-      const idx = k ? prev.findIndex((it) => it.key === k) : -1;
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { ...prev[idx], todo: list };
-        return next;
-      }
-      const key = nextKey();
-      todoKeyRef.current = key;
-      return [...prev, { key, role: 'todo', text: '', todo: list }];
-    });
-    return true;
+  /** `todo.updated`, or the `todo_state` snapshot a resume carries. */
+  function applyTodo(state: { todos?: unknown } | null | undefined) {
+    const list = parseTodoList(state);
+    if (list === null) return;
+    todoRef.current = list;
+    updateItems((prev) => withTodo(prev, list, nextKey));
   }
 
   async function loadHistory(storedId: string) {
     const history = await withAuthRetry((r) => r.getMessages(storedId, profileRef.current ?? undefined));
     if (cancelledRef.current) return;
     const reloaded = historyToItems(history.messages, nextKey);
-    updateItems(() => reloaded);
+    // The todo list is not a history row: it is re-attached from the latest snapshot.
+    const todo = todoRef.current;
+    updateItems(() => (todo ? withTodo(reloaded, todo, nextKey) : reloaded));
     // The reload re-keyed every row, so a card open now lost its anchor. It is NOT pinned here: the
     // replay that follows appends the running tool row that asked for it, and a pin under the reloaded
     // last row put the card above that row (D1). Recorded instead, it draws at the tail until the
@@ -460,11 +429,7 @@ export default function ChatScreen() {
     // is dead after the re-key, so no override survives: none are passed.
     const requests = readTurn().requests;
     setCardAnchors(cardPinner.onHistoryReplace(requests, {}, reloaded));
-    // historyToItems never emits subagent/todo rows; clear stale live-card keys
-    // so a reconnect/history replace can't update a row that no longer exists.
     // Request cards live in the turn store, NOT in items, so they survive this replace.
-    activeSubagentKeyRef.current = null;
-    todoKeyRef.current = null;
   }
 
   /** The reconnect sequence ended (ready, failed, or start() rejected): pin the cards the pinner
@@ -479,24 +444,20 @@ export default function ChatScreen() {
     if (p.kind === 'attempt') {
       cardPinner.sequenceStarted();
       setReady(false);
-      // A subagent card is NOT sealed here: when the replay ring no longer reaches the turn's
-      // anchor, the reconnect keeps the screen and the gap's subagent.* events continue the same
-      // card (A1). It is sealed below once we know the turn is over or the reconnect gave up.
+      // A subagent card is NOT sealed here: delegation runs in the background, so its events may
+      // continue after the reconnect. It is sealed below only if the reconnect gives up.
       setReconnectNote(`Connection lost — reconnecting (${p.attempt}/${p.max})…`);
     } else if (p.kind === 'ready') {
       pinCardsAfterSequence();
       // A turn that finished while the socket was down never delivers message.complete
       // (resume reports running:false, replay is skipped) — drop the stale thinking flag.
-      if (readTurn().turn === 'idle') {
-        setThinking(false);
-        finalizeSubagents(); // socket drop mid-delegation, turn over: seal the card
-      }
+      if (readTurn().turn === 'idle') setThinking(false);
       setReconnectNote(null);
       setError(null);
       setReady(true);
     } else {
       pinCardsAfterSequence();
-      finalizeSubagents(); // gave up: nothing will update the card again
+      updateItems(sealSubagentCards); // gave up: nothing will update them again
       setReconnectNote(null);
       setError(p.gone ? 'This chat no longer exists.' : 'Could not reconnect. Check your VPN or Wi-Fi, then reopen this chat.');
     }
@@ -533,13 +494,12 @@ export default function ChatScreen() {
         const status = completeStatus(p);
         setThinking(false);
         finishAssistant();
-        finalizeSubagents();
         const fx = completionEffects(status, !live);
         if (fx.stoppedMarker) {
           const marker: ChatItem = { key: nextKey(), role: 'status', text: 'Stopped', marker: 'stopped' };
           updateItems((prev) => appendStoppedMarker(prev, marker));
         } else if (status === 'error') {
-          setError(p?.error || 'The turn failed.');
+          setError(turnErrorText(p));
         }
         if (fx.successHaptic) void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         break;
@@ -548,19 +508,22 @@ export default function ChatScreen() {
         const p = e.payload as GatewayEventMap['tool.start'] | undefined;
         setThinking(false);
         finishAssistant();
-        if (p?.name === 'todo') break; // todo renders as TodoCard on complete
+        if (p?.name === 'todo_list') break; // renders as TodoCard, from todo.updated
         startTool(p);
         break;
       }
       case 'tool.complete': {
         const p = e.payload as GatewayEventMap['tool.complete'] | undefined;
-        if (p?.name === 'todo') {
-          if (!upsertTodo(p)) append('status', 'Todo update failed');
+        if (p?.name === 'todo_list') {
+          if ((e.payload as { is_error?: boolean }).is_error) append('status', 'Todo update failed');
           break;
         }
         completeTool(p);
         break;
       }
+      case 'todo.updated':
+        applyTodo(e.payload as { todos?: unknown } | undefined);
+        break;
       case 'status.update': {
         const p = e.payload as GatewayEventMap['status.update'] | undefined;
         if (p?.text) append('status', p.text);
@@ -587,7 +550,6 @@ export default function ChatScreen() {
         // decided); in streaming it is an inline notice and the turn continues (review M6).
         const p = e.payload as GatewayEventMap['error'] | undefined;
         setThinking(false);
-        if (readTurn().turn === 'idle') finalizeSubagents();
         setError(p?.message ?? 'agent error');
         break;
       }
@@ -597,7 +559,7 @@ export default function ChatScreen() {
   // Keep the transport's long-lived callbacks pointed at this render's closures.
   // Declared BEFORE the mount effect so it runs first.
   useEffect(() => {
-    handlersRef.current = { applyEvent, loadHistory, onPhase, onNewCard, pinCardsAfterSequence };
+    handlersRef.current = { applyEvent, applyTodo, loadHistory, onPhase, onNewCard, pinCardsAfterSequence };
   });
 
   useEffect(() => {
@@ -616,7 +578,10 @@ export default function ChatScreen() {
       },
       // Only adopt a built (non-lazy) resume's model — a lazy reattach reports the gateway
       // default, and an info-less resume omits it; neither may clobber the known model.
-      onResumed: (res) => setPill((p) => withResumedModel(p, res.info)),
+      onResumed: (res) => {
+        setPill((p) => withResumedModel(p, res.info));
+        handlersRef.current?.applyTodo(res.todo_state);
+      },
       onPhase: (p) => handlersRef.current?.onPhase(p),
       applyEvent: (e) => handlersRef.current?.applyEvent(e),
       anchorKey: () => itemsMirror.anchorKey(),

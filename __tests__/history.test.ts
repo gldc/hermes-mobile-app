@@ -372,3 +372,25 @@ describe('historyToItems', () => {
     });
   });
 });
+
+describe('v1.0.0 user rows', () => {
+  it('shows a steer row by its clean text and marks it steered', () => {
+    const items = historyToItems(
+      [msg({ role: 'user', display_kind: 'steer', display_content: 'use tabs', content: '[OUT-OF-BAND USER MESSAGE]\nuse tabs\n[/OUT-OF-BAND USER MESSAGE]' })],
+      keyer(),
+    );
+    expect(items).toEqual([{ key: 'k0', role: 'user', text: 'use tabs', complete: true, steered: true }]);
+  });
+
+  it.each([
+    ['what is this?\n@image:/home/h/images/a.jpg', 'what is this?\n[Photo]'],
+    ['what is this?\n@image:`/home/h/my images/a.jpg`\n[screenshot]', 'what is this?\n[Photo]'],
+    ['@image:/home/h/images/a.jpg', '[Photo]'],
+  ])('replaces the persisted image path in %j', (content, text) => {
+    expect(historyToItems([msg({ role: 'user', content })], keyer())[0].text).toBe(text);
+  });
+
+  it('leaves an assistant reply that mentions @image: alone', () => {
+    expect(historyToItems([msg({ role: 'assistant', content: '@image:x' })], keyer())[0].text).toBe('@image:x');
+  });
+});
