@@ -35,6 +35,11 @@ describe('turn state (spec §5.1)', () => {
     const m = run([{ type: 'event.message.start', replayed: false }, { type: 'event.message.complete', status: 'interrupted', replayed: false }]);
     expect(m).toMatchObject({ turn: 'idle', lastStatus: 'interrupted' });
   });
+  it('the completion of a cancelled queued message reads as interrupted', () => {
+    // v1.0.0 sends no `status` for it, only `outcome`.
+    expect(completeStatus({ text: '', outcome: 'cancelled' })).toBe('interrupted');
+    expect(completeStatus({ status: 'complete', outcome: 'completed' })).toBe('complete');
+  });
   it('error in waiting ends the turn; error in streaming does not', () => {
     expect(run([{ type: 'submit.sent' }, { type: 'event.error', replayed: false }])).toMatchObject({ turn: 'idle', lastStatus: 'error' });
     expect(run([{ type: 'event.message.start', replayed: false }, { type: 'event.error', replayed: false }]).turn).toBe('streaming');
@@ -170,7 +175,7 @@ describe('request cards (spec §6.0)', () => {
     expect(m.requests.map((r) => [r.id, r.status, r.cancelReason])).toEqual([
       ['prompt:kept', 'pending', undefined],
       ['prompt:gone', 'cancelled', 'settled'],
-      ['srq-server', 'pending', undefined],
+      ['srq-server', 'cancelled', 'session_closed'],
     ]);
     expect(cancelLabel('settled')).toBe('No longer open');
   });
@@ -215,16 +220,36 @@ describe('request cards (spec §6.0)', () => {
       ['srq-gone', 'cancelled', 'session_closed'],
     ]);
   });
-  it('resume.seeded running:true leaves open cards (and a stopping turn) alone', () => {
+  it('resume.seeded running:true keeps listed cards (and a stopping turn)', () => {
     const m = run([
       { type: 'event.message.start', replayed: false },
       { type: 'request.received', card: card() },
       { type: 'stop.sent' },
-      { type: 'resume.seeded', running: true },
+      { type: 'resume.seeded', running: true, openRequestIds: ['srq-1'] },
     ]);
     expect(m.turn).toBe('stopping');
     expect(m.requests[0]).toMatchObject({ status: 'pending' });
     expect(m.requests[0].cancelReason).toBeUndefined();
+  });
+  it('resume.seeded running:true closes a server-request card the resume does not list', () => {
+    // A secret/sudo/clarify that ended while the socket was down must not stay answerable.
+    const m = run([
+      { type: 'request.received', card: card({ id: 'srq-stale', kind: 'secure-entry', method: 'secret' }) },
+      { type: 'resume.seeded', running: true },
+    ]);
+    expect(m.requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'session_closed' });
+  });
+  it('submit.finished ends the wait without touching open cards', () => {
+    // An already-finished submission says nothing about another turn's open approval.
+    const m = run([
+      { type: 'request.received', card: card({ id: 'prompt:other' }) },
+      { type: 'submit.sent' },
+      { type: 'submit.finished' },
+    ]);
+    expect(m.turn).toBe('idle');
+    expect(m.requests[0].status).toBe('pending');
+    expect(run([{ type: 'submit.sent' }, { type: 'stop.sent' }, { type: 'submit.finished' }]).turn).toBe('idle');
+    expect(run([{ type: 'event.message.start', replayed: false }, { type: 'submit.finished' }]).turn).toBe('streaming');
   });
   it('toCancelReason maps unknown wire reasons to session_closed', () => {
     expect(toCancelReason('timeout')).toBe('timeout');

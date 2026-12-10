@@ -49,6 +49,8 @@ export interface TurnModel {
 
 export type TurnAction =
   | { type: 'submit.sent' }
+  /** The gateway had already run this submission: no turn events will follow. */
+  | { type: 'submit.finished' }
   | { type: 'event.message.start'; replayed: boolean }
   | { type: 'event.message.complete'; status: CompleteStatus; replayed: boolean; generation?: number }
   | { type: 'event.error'; replayed: boolean }
@@ -81,11 +83,11 @@ function closeEnded(requests: RequestCardState[], generation: number | undefined
   return requests.map((r) => (ended(r) ? { ...r, status: 'cancelled', cancelReason: reason } : r));
 }
 
-/** `resume.seeded`: the resume lists every prompt still open, so an unlisted prompt card is over,
- * running or not. A server request on an idle session was withdrawn while the socket was down
- * (review I2). Listed cards stay open; settled cards keep their outcome. */
-function closeUnlisted(requests: RequestCardState[], running: boolean, listed: readonly string[] = []): RequestCardState[] {
-  const gone = (r: RequestCardState) => OPEN.has(r.status) && !listed.includes(r.id) && (isPromptCard(r.id) || !running);
+/** `resume.seeded`: the resume lists everything still open (`prompts`, `open_requests`), so any
+ * other open card ended while we were not looking, running or not. Settled cards keep their
+ * outcome. */
+function closeUnlisted(requests: RequestCardState[], listed: readonly string[] = []): RequestCardState[] {
+  const gone = (r: RequestCardState) => OPEN.has(r.status) && !listed.includes(r.id);
   if (!requests.some(gone)) return requests;
   return requests.map((r) =>
     gone(r) ? { ...r, status: 'cancelled', cancelReason: isPromptCard(r.id) ? 'settled' : 'session_closed' } : r,
@@ -174,6 +176,8 @@ export function reduceTurn(model: TurnModel, action: TurnAction): TurnModel {
   switch (action.type) {
     case 'submit.sent':
       return model.turn === 'idle' ? { ...model, turn: 'waiting', lastStatus: null } : model;
+    case 'submit.finished':
+      return model.turn === 'waiting' || model.turn === 'stopping' ? { ...model, turn: 'idle' } : model;
     case 'event.message.start':
       return { ...model, turn: 'streaming', lastStatus: null };
     case 'event.message.complete':
@@ -191,7 +195,7 @@ export function reduceTurn(model: TurnModel, action: TurnAction): TurnModel {
     case 'stop.failed':
       return model.turn === 'stopping' ? { ...model, turn: 'streaming' } : model;
     case 'resume.seeded': {
-      const requests = closeUnlisted(model.requests, action.running, action.openRequestIds);
+      const requests = closeUnlisted(model.requests, action.openRequestIds);
       if (!action.running) return { ...model, turn: 'idle', requests };
       // A Stop already in flight stays 'stopping' until message.complete arrives.
       return { ...model, turn: model.turn === 'stopping' ? 'stopping' : 'streaming', requests };
@@ -211,8 +215,10 @@ export function shouldFireSideEffects(action: TurnAction): boolean {
 // ── event → action mapping ──
 
 export function completeStatus(payload: unknown): CompleteStatus {
-  const s = (payload as { status?: unknown } | null | undefined)?.status;
-  return s === 'error' || s === 'interrupted' ? s : 'complete';
+  const p = payload as { status?: unknown; outcome?: unknown } | null | undefined;
+  // A queued message that was cancelled before it ran completes with only an `outcome`.
+  if (p?.status === undefined && p?.outcome === 'cancelled') return 'interrupted';
+  return p?.status === 'error' || p?.status === 'interrupted' ? p.status : 'complete';
 }
 
 /** What to show for a failed turn: the gateway's explanation arrives as the reply `text`,

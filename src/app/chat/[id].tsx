@@ -832,7 +832,7 @@ export default function ChatScreen() {
       if (image) await t.client.call('image.attach_bytes', buildAttachParams(sid, image));
       const { alreadyDone } = await submit(sid, text);
       if (alreadyDone) {
-        dispatchTurn({ type: 'resume.seeded', running: false }); // waiting → idle: no events will follow
+        dispatchTurn({ type: 'submit.finished' }); // no turn events will follow
         setThinking(false);
         await reloadHistory();
       }
