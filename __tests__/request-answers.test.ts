@@ -16,7 +16,7 @@ const base = (over: Partial<RequestCardState>): RequestCardState => ({
 
 /** The responder guards on the STORE's card, as the screen wires it (final review m1): cards are put in
  * the store with `card()` / `clarify()`, and every dispatched action is reduced into it. */
-function harness(respondOk = true) {
+function harness(respondOk = true, stillHeld = false) {
   let model: TurnModel = initialTurnModel();
   const put = (c: RequestCardState) => {
     model = { ...model, requests: [...model.requests.filter((r) => r.id !== c.id), c] };
@@ -28,7 +28,7 @@ function harness(respondOk = true) {
   const respond = jest.fn((_id: string, _r: Record<string, unknown>) => respondOk);
   const drop = jest.fn();
   const deps: ResponderDeps = {
-    registry: { respond, drop },
+    registry: { respond, drop, has: () => stillHeld },
     call: (async (method: string, params: unknown) => {
       calls.push({ method, params });
       const next = replies[method]?.shift();
@@ -58,7 +58,7 @@ function harness(respondOk = true) {
 
 test('result builders match the wire contract exactly', () => {
   expect(approvalResult('once')).toEqual({ choice: 'once' });
-  expect(clarifySingleResult('')).toEqual({ answer: '' });
+  expect(clarifySingleResult('')).toEqual({ answers: { single: '' } });
   expect(clarifySkipAllResult()).toEqual({});
   expect('answers' in clarifySkipAllResult()).toBe(false);
   expect(valueResult('v')).toEqual({ value: 'v' });
@@ -76,6 +76,12 @@ describe('approve', () => {
     const h = harness(false);
     expect(await h.r.approve(h.card({}), 'deny')).toEqual({ ok: false, message: 'This request is no longer open.' });
     expect(h.actions).toEqual([{ type: 'request.cancelled', id: 'srq-1', reason: 'session_closed' }]);
+  });
+  it('an answer that reached no socket keeps the card open', () => {
+    const h = harness(false, true);
+    expect(h.r.value(h.card({ kind: 'secure-entry', method: 'secret' }), 'v')).toEqual({ ok: false, message: 'Not connected.' });
+    expect(h.actions).toEqual([]);
+    expect(h.status()).toBe('pending');
   });
   it('a settled card is not answered twice (double tap)', async () => {
     const h = harness();
@@ -119,9 +125,9 @@ describe('clarify', () => {
     h.r.clarifySingle(h.clarify({ id: 'srq-2' }), '');
     h.r.clarifySingle(h.clarify({ id: 'srq-3' }), ['A', 'C']);
     expect(h.respond.mock.calls).toEqual([
-      ['srq-1', { answer: 'Blue' }],
-      ['srq-2', { answer: '' }],
-      ['srq-3', { answer: '["A","C"]' }],
+      ['srq-1', { answers: { single: 'Blue' } }],
+      ['srq-2', { answers: { single: '' } }],
+      ['srq-3', { answers: { single: '["A","C"]' } }],
     ]);
     expect(h.calls).toHaveLength(0);
     expect(h.actions).toEqual([

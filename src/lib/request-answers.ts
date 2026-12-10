@@ -13,7 +13,7 @@ export function approvalResult(choice: ApprovalResult['choice']): ApprovalResult
   return { choice };
 }
 export function clarifySingleResult(answer: string): ClarifyResult {
-  return { answer };
+  return { answers: { single: answer } };
 }
 export function clarifySkipAllResult(): ClarifyResult {
   return {};
@@ -31,7 +31,7 @@ export interface ResponderDeps {
   /** `drop` is used only when `clarify.lock` resolves the whole batch: that path never goes
    * through `respond` (no response frame is sent), so nothing else removes the registry entry
    * (Preflight F11 — symmetry with the router's `request.cancel` handling). */
-  registry: Pick<RequestRegistry, 'respond' | 'drop'>;
+  registry: Pick<RequestRegistry, 'respond' | 'drop' | 'has'>;
   call: GatewayClient['call'];
   dispatch: (a: TurnAction) => void;
   liveSessionId: () => string | null;
@@ -59,11 +59,13 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
   /** Still answerable per the store: a card gone from it, answering, or settled is not (m1). */
   const isPending = (card: RequestCardState) => deps.current(card.id)?.status === 'pending';
 
-  /** Response frame via the latest delivery of this id; an unknown id means it's gone. */
-  function respond(card: RequestCardState, result: Record<string, unknown>): boolean {
-    if (deps.registry.respond(card.id, result)) return true;
+  /** Response frame via the latest delivery of this id. Still held = nothing was sent (no socket):
+   *  the card stays open. An unknown id means the request is gone. */
+  function respond(card: RequestCardState, result: Record<string, unknown>): AnswerOutcome {
+    if (deps.registry.respond(card.id, result)) return { ok: true };
+    if (deps.registry.has(card.id)) return { ok: false, message: 'Not connected.' };
     deps.dispatch({ type: 'request.cancelled', id: card.id, reason: 'session_closed' });
-    return false;
+    return GONE;
   }
 
   async function lock(card: RequestCardState, qid: string, answer: ClarifyAnswer): Promise<LockOutcome> {
@@ -92,7 +94,8 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
     async approve(card, choice) {
       if (!isPending(card)) return { ok: true };
       if (!card.legacy) {
-        if (!respond(card, { ...approvalResult(choice) })) return GONE;
+        const sent = respond(card, { ...approvalResult(choice) });
+        if (!sent.ok) return sent;
         deps.dispatch({ type: 'request.answered', id: card.id, resolution: choice });
         return { ok: true };
       }
@@ -114,7 +117,8 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
       if (!isPending(card)) return { ok: true };
       // ClarifyResult.answer is a string; the gateway parses a JSON array for multi-select.
       const wire = Array.isArray(answer) ? JSON.stringify(answer) : answer;
-      if (!respond(card, { ...clarifySingleResult(wire) })) return GONE;
+      const sent = respond(card, { ...clarifySingleResult(wire) });
+      if (!sent.ok) return sent;
       deps.dispatch({ type: 'request.answered', id: card.id, skipped: wire === '', resolution: summary(answer) });
       return { ok: true };
     },
@@ -142,14 +146,16 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
 
     clarifySkipAll(card) {
       if (!isPending(card)) return { ok: true };
-      if (!respond(card, { ...clarifySkipAllResult() })) return GONE;
+      const sent = respond(card, { ...clarifySkipAllResult() });
+      if (!sent.ok) return sent;
       deps.dispatch({ type: 'request.answered', id: card.id, skipped: true });
       return { ok: true };
     },
 
     value(card, value) {
       if (!isPending(card)) return { ok: true };
-      if (!respond(card, { ...valueResult(value) })) return GONE;
+      const sent = respond(card, { ...valueResult(value) });
+      if (!sent.ok) return sent;
       deps.dispatch({ type: 'request.answered', id: card.id, skipped: value === '' });
       return { ok: true };
     },

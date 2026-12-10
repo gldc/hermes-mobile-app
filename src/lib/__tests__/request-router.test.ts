@@ -8,8 +8,12 @@ function srq(id: string, method: string, params: Record<string, unknown> = {}, r
   const wire: unknown[] = [];
   const req: ServerRequest = {
     id, method, params, replayed,
-    respond: (result) => wire.push({ result }),
-    fail: (code, message) => wire.push({ error: { code, message } }),
+    respond: (result) => {
+      wire.push({ result });
+    },
+    fail: (code, message) => {
+      wire.push({ error: { code, message } });
+    },
   };
   return { req, wire };
 }

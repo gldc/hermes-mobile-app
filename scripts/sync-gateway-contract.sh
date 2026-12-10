@@ -9,7 +9,7 @@ set -euo pipefail
 REPO="${HERMES_AGENT_REPO:-$HOME/Developer/hermes-agent}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/src/vendor/hermes-gateway"
-FILES=(json-rpc-channel.ts json-rpc-gateway.ts gateway-events.ts gateway-contract.generated.ts)
+FILES=(json-rpc-channel.ts json-rpc-gateway.ts gateway-events.ts gateway-contract.generated.ts gateway-liveness-policy.ts user-device.ts websocket-url.ts)
 
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 rewrite() { sed -E "s#(from '\./[^']+)\.js'#\1'#g"; }

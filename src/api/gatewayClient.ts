@@ -64,9 +64,10 @@ export class GatewayClient {
     });
   }
 
-  /** Resolves only after socket open AND `gateway.ready` AND one macrotask tick,
-   * so the channel's `client.capabilities` frame is on the wire before the caller
-   * sends `session.resume` (review M2). Zombie-safe: drops any current socket first. */
+  /** Resolves only after socket open AND `gateway.ready` AND one macrotask tick, so the
+   * channel's handshake frame (`client.hello {capabilities: {server_requests: true}}`) is on the
+   * wire before the caller sends `session.resume` (review M2). Zombie-safe: drops any current
+   * socket first. */
   async connect(url: string): Promise<void> {
     this.inner.invalidate(); // no-op without a socket; drops a zombie/half-open one
     const ready = new Promise<void>((resolve, reject) => {
@@ -92,7 +93,7 @@ export class GatewayClient {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
-    await new Promise<void>((r) => setTimeout(r, 0)); // one macrotask: capabilities frame already sent
+    await new Promise<void>((r) => setTimeout(r, 0)); // one macrotask: handshake frame already sent
   }
 
   invalidate(): void {

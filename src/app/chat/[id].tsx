@@ -242,6 +242,7 @@ export default function ChatScreen() {
       // A's registry is null only before mount / after unmount → "no longer open".
       registry: {
         respond: (id, result) => registryRef.current?.respond(id, result) ?? false,
+        has: (id) => registryRef.current?.has(id) ?? false,
         drop: (id) => registryRef.current?.drop(id),
       },
       call: callGw,
