@@ -129,7 +129,7 @@ test('local timeout passes while the Face ID prompt is up: nothing sent (Review 
   await render(<SecureEntryCard card={secret()} provenance="hub" onSend={onSend} onSkip={jest.fn()} authenticate={() => d.promise} now={() => clock} />);
   await fireEvent.changeText(field(), SECRET);
   await fireEvent.press(screen.getByRole('button', { name: 'Send with Face ID' }));
-  clock = T0 + 300_000;
+  clock = T0 + 120_000;
   await act(async () => d.resolve({ ok: true }));
   expect(onSend).not.toHaveBeenCalled();
   expect(screen.getByText('Timed out')).toBeOnTheScreen();
@@ -175,11 +175,11 @@ test.each([
 test('countdown ticks and the card times out locally (value cleared)', async () => {
   jest.useFakeTimers({ now: T0 });
   await render(<SecureEntryCard card={secret()} provenance="hub" onSend={jest.fn()} onSkip={jest.fn()} authenticate={ok} />);
-  expect(screen.getByText('5:00')).toBeOnTheScreen();
+  expect(screen.getByText('2:00')).toBeOnTheScreen();
   await fireEvent.changeText(field(), SECRET);
   await act(async () => jest.advanceTimersByTime(60_000));
-  expect(screen.getByText('4:00')).toBeOnTheScreen();
-  await act(async () => jest.advanceTimersByTime(240_000));
+  expect(screen.getByText('1:00')).toBeOnTheScreen();
+  await act(async () => jest.advanceTimersByTime(60_000));
   expect(screen.getByText('Timed out')).toBeOnTheScreen();
   expect(screen.queryByDisplayValue(SECRET)).toBeNull();
 });

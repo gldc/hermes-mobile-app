@@ -115,6 +115,16 @@ describe('reloadMcp', () => {
     expect(await reloadMcp(r.call, 's1')).toEqual({ kind: 'reloaded', thisChatOnly: true });
   });
 
+  it('names the servers that did not connect beside what did apply', async () => {
+    const r = recorder({ status: 'reloaded', session: 'applied', unavailable: ['linear', 'asana'], session_servers: [] });
+    expect(await reloadMcp(r.call, 's1')).toEqual({ kind: 'reloaded', thisChatOnly: false, unavailable: ['linear', 'asana'] });
+  });
+
+  it('a reload refused because servers did not connect says which', async () => {
+    const e = new RpcError('mcp_servers_unavailable', 4001, { reason: 'mcp_servers_unavailable', detail: 'did not connect: linear' });
+    expect(await reloadMcp(recorder(e).call, null)).toEqual({ kind: 'error', message: 'Connectors did not connect: linear' });
+  });
+
   it('treats any other answer as a failure, with the gateway message when there is one', async () => {
     expect(await reloadMcp(recorder({ status: 'confirm_required', message: 'Reply now' }).call, 's1')).toEqual({
       kind: 'error',

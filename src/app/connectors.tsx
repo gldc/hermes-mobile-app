@@ -183,7 +183,9 @@ export default function ConnectorsScreen() {
       });
     } else {
       clearMcpChanged(mark);
-      setReloadNote({ tone: 'info', text: outcome.thisChatOnly ? 'Reloaded for this chat only.' : 'Reloaded.' });
+      const done = outcome.thisChatOnly ? 'Reloaded for this chat only.' : 'Reloaded.';
+      const missing = outcome.unavailable ? ` Did not connect: ${outcome.unavailable.join(', ')}.` : '';
+      setReloadNote({ tone: 'info', text: done + missing });
     }
     void fetchList(); // the list and the status lines, as the gateway has them now
   }, [fetchList]);
@@ -233,7 +235,7 @@ export default function ConnectorsScreen() {
                   accessibilityRole="button"
                   accessibilityLabel="Add connector"
                   hitSlop={4}
-                  onPress={() => router.push('/connectors/add')}
+                  onPress={() => router.push('/connectors/custom')}
                   style={({ pressed }) => ({ padding: 10, opacity: pressed ? 0.5 : 1 })}
                 >
                   <Icon sf="plus" size={22} color={colors.accent} />
@@ -306,9 +308,9 @@ export default function ConnectorsScreen() {
               <Icon sf="powerplug" size={44} color={colors.textFaint} />
               <Text style={{ color: colors.text, fontSize: 18, fontWeight: '600' }}>No connectors yet</Text>
               <Text style={{ color: colors.textDim, fontSize: 14, textAlign: 'center' }}>
-                Connectors give the agent on your gateway more tools. Add one from the catalog or by URL.
+                Connectors give the agent on your gateway more tools. Add one by its URL.
               </Text>
-              <CardButton label="Add a connector" a11y="Add a connector" onPress={() => router.push('/connectors/add')} primary />
+              <CardButton label="Add a connector" a11y="Add a connector" onPress={() => router.push('/connectors/custom')} primary />
             </View>
           ) : null
         }

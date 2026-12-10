@@ -4,7 +4,7 @@ import type { SkillInfo } from '@/api/skills';
 import type { RequestCardState } from '@/lib/turn-controller';
 import type { SecretRequestParams, SudoRequestParams } from '@/vendor/hermes-gateway';
 
-export const SECURE_ENTRY_TIMEOUT_S = { secret: 300, sudo: 120 } as const;
+export const SECURE_ENTRY_TIMEOUT_S = { secret: 120, sudo: 120 } as const;
 export type SecureMethod = keyof typeof SECURE_ENTRY_TIMEOUT_S;
 export type ProvenanceLabel = NonNullable<SkillInfo['provenance']> | 'unknown';
 

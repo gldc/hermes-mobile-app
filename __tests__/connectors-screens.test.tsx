@@ -219,7 +219,7 @@ describe('Connectors list', () => {
     mockList.mockRejectedValue(new HttpError(404, 'Not Found'));
     await open('/connectors');
     expect(screen.getByText('Connectors aren’t available')).toBeTruthy();
-    expect(screen.getByText("This gateway doesn't support connectors (needs Hermes 0.21.5 or later).")).toBeTruthy();
+    expect(screen.getByText("This gateway doesn't support connectors (needs Hermes 1.0.0 or later).")).toBeTruthy();
   });
 
   it('no connectors: the empty state', async () => {
@@ -588,6 +588,18 @@ describe('Connectors list — reload', () => {
     });
     await answerAlert('Reload');
     expect(screen.getByText('Reloaded for this chat only.')).toBeTruthy();
+  });
+
+  it('a reload with servers that did not connect names them', async () => {
+    reloadOutcome = { kind: 'reloaded', thisChatOnly: false, unavailable: ['linear', 'asana'] };
+    publishSessionMcpTarget(owner, target(true));
+    markMcpChanged();
+    await open('/connectors');
+    await act(async () => {
+      await fireEvent.press(reloadButton());
+    });
+    await answerAlert('Reload');
+    expect(screen.getByText('Reloaded. Did not connect: linear, asana.')).toBeTruthy();
   });
 
   it('a failed reload keeps the banner and shows the gateway message', async () => {

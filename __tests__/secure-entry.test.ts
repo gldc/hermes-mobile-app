@@ -9,10 +9,10 @@ const card = (method: 'secret' | 'sudo', params: Record<string, unknown>): Reque
   receivedAt: 0, anchorKey: null,
 });
 
-test('timeouts: secret 300 s, sudo 120 s, never negative', () => {
-  expect(secondsRemaining('secret', 1_000, 1_000)).toBe(300);
+test('timeouts: secret 120 s, sudo 120 s, never negative', () => {
+  expect(secondsRemaining('secret', 1_000, 1_000)).toBe(120);
   expect(secondsRemaining('sudo', 1_000, 1_000)).toBe(120);
-  expect(secondsRemaining('secret', 0, 60_500)).toBe(240);
+  expect(secondsRemaining('secret', 0, 60_500)).toBe(60);
   expect(secondsRemaining('sudo', 0, 999_999)).toBe(0);
 });
 test('countdown text and VoiceOver label', () => {
