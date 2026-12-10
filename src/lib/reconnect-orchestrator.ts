@@ -42,7 +42,7 @@ export interface OrchestratorDeps {
   onLiveSessionId: (liveId: string) => void;
   sleep: (ms: number) => Promise<void>;
   /** The session prompts the resume lists as open (they become cards). */
-  onPrompts?: (prompts: CanonicalPendingPrompt[]) => void;
+  onPrompts?: (prompts: CanonicalPendingPrompt[], lastSequence?: number) => void;
   /** Additive (see plan "Contract deviations"): the full resume result (model pill, claim). */
   onResumed?: (res: ResumeResult) => void;
   /** Additive: progress for the reconnect note / error line / ready flag. */
@@ -84,7 +84,7 @@ export function seedFromResume(
   sink.onLiveSessionId(res.session_id);
   sink.onResumed?.(res);
   const running = resumeRunning(res);
-  if (res.prompts?.length) sink.onPrompts?.(res.prompts);
+  if (res.prompts) sink.onPrompts?.(res.prompts, res.last_sequence);
   // Everything this resume lists as open keeps its card (I2); other prompt cards are over.
   const openRequestIds =
     res.open_requests || res.prompts

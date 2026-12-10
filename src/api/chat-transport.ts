@@ -84,7 +84,7 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
     applyReplayedEvent: sink,
     onLiveSessionId: opts.onLiveSessionId,
     onResumed,
-    onPrompts: (prompts) => router.receivePrompts(prompts),
+    onPrompts: (prompts, seq) => router.receivePrompts(prompts, seq),
     onPhase: opts.onPhase,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
   });
@@ -113,7 +113,7 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
       seedFromResume(res, {
         onLiveSessionId: opts.onLiveSessionId,
         onResumed,
-        onPrompts: (prompts) => router.receivePrompts(prompts),
+        onPrompts: (prompts, seq) => router.receivePrompts(prompts, seq),
         dispatch: store.dispatch,
       });
       return res.session_id;
@@ -122,6 +122,7 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
       if (disposed) return;
       disposed = true;
       orchestrator.dispose(); // FIRST: the close below must not start a reconnect
+      router.dispose();
       client.close();
     },
   };

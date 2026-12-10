@@ -726,6 +726,13 @@ describe('seedFromResume', () => {
     expect(log).toEqual([prompts, { type: 'resume.seeded', running: true, openRequestIds: ['srq-a', 'prompt:p1'] }]);
   });
 
+  it('passes last_sequence with the prompts, even when none is open', () => {
+    const got: unknown[] = [];
+    const res = resume({ running: true, prompts: [], last_sequence: 50 });
+    seedFromResume(res as any, { onLiveSessionId: () => {}, onPrompts: (p, seq) => got.push([p, seq]), dispatch: () => {} });
+    expect(got).toEqual([[[], 50]]);
+  });
+
   it('returns false and works without onResumed (optional)', () => {
     const dispatched: TurnAction[] = [];
     const running = seedFromResume(resume({ running: false }) as any, {

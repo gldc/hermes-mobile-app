@@ -23,11 +23,19 @@ function setup() {
   const registry = createRequestRegistry();
   const newCards: [string, boolean][] = [];
   let anchor: string | null = 'i7';
+  const timers: { fn: () => void; ms: number; cancelled: boolean }[] = [];
   const router = createRequestRouter({
     store, registry, anchorKey: () => anchor, now: () => 42,
     onNewCard: (c, replayed) => newCards.push([c.id, replayed]),
+    setTimer: (fn, ms) => {
+      const t = { fn, ms, cancelled: false };
+      timers.push(t);
+      return () => {
+        t.cancelled = true;
+      };
+    },
   });
-  return { store, registry, router, newCards, setAnchor: (a: string | null) => (anchor = a) };
+  return { store, registry, router, newCards, timers, setAnchor: (a: string | null) => (anchor = a) };
 }
 
 describe('request router', () => {
@@ -138,6 +146,43 @@ describe('prompt events (v1.0.0 approvals and shared clarify)', () => {
     router.handleEvent({ type: 'approval.request', payload: approvalPrompt() });
     expect(router.handleEvent({ type, payload: { prompt_id: 'p1', execution_generation: 2 } })).toBe(true);
     expect(store.getState().requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'settled' });
+  });
+
+  // The gateway announces `<kind>.settled` for an expired prompt only when the turn ends.
+  it('a prompt closes itself as timed out after its timeout_s', () => {
+    const { store, router, timers } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ timeout_s: 300 }) });
+    router.receivePrompts([approvalPrompt({ timeout_s: 300 })]); // re-listing arms no second timer
+    expect(timers.map((t) => t.ms)).toEqual([300_000]);
+    timers[0].fn();
+    expect(store.getState().requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'timeout' });
+  });
+
+  it('the deadline leaves an answered card alone, and dispose cancels it', () => {
+    const { store, router, timers } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ timeout_s: 300 }) });
+    store.dispatch({ type: 'request.answered', id: 'prompt:p1', resolution: 'once' });
+    timers[0].fn();
+    expect(store.getState().requests[0].status).toBe('answered');
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ prompt_id: 'p9', timeout_s: 300 }) });
+    router.dispose();
+    expect(timers[1].cancelled).toBe(true);
+  });
+
+  it('a prompt without a usable timeout_s arms no timer', () => {
+    const { router, timers } = setup();
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ timeout_s: undefined }) });
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt({ prompt_id: 'p3', timeout_s: 31_536_000 }) });
+    expect(timers).toEqual([]);
+  });
+
+  it('a replayed prompt from before the resume that did not list it makes no card', () => {
+    const { store, router } = setup();
+    router.receivePrompts([], 50);
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt(), replayed: true, seq: 50 });
+    expect(store.getState().requests).toEqual([]);
+    router.handleEvent({ type: 'approval.request', payload: approvalPrompt(), replayed: true, seq: 51 });
+    expect(store.getState().requests).toHaveLength(1);
   });
 
   it('settled leaves a card we are answering to the RPC result', () => {
