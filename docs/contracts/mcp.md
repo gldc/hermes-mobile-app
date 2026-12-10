@@ -1,6 +1,7 @@
-# Wire contracts: MCP connectors (servers, OAuth, catalog, test, status)
+# Wire contracts: MCP connectors (servers, OAuth, test, status)
 
-Verified against the hermes-agent tree at `v2026.9.24` (0.21.5) on 2026-10-01, and read-only
+The app targets v1.0.0; routes not noted otherwise were
+verified against the hermes-agent tree at `v2026.9.24` (0.21.5) on 2026-10-01, and read-only
 against the live gateway. Server files: `hermes_cli/web_routers/mcp.py`,
 `hermes_cli/web_server_mcp.py`, `hermes_cli/web_models.py`, `tools/mcp_dashboard_oauth.py`,
 `tui_gateway/methods_tools.py`. App modules: `src/api/mcp.ts` (REST), `src/api/mcpSession.ts` (RPC).
@@ -107,33 +108,10 @@ to allow (`explainOauthRefusal`, `oauthRedirectAddress` in `src/lib/mcp.ts`). Wi
 allowed there (`<gateway>/api/mcp/oauth/callback/*`), the sign-in completed on the device, and the
 redirect was rebuilt with the `https` scheme without `HERMES_DASHBOARD_PUBLIC_URL`.
 
-### Catalog — `GET /api/mcp/catalog`
+### Catalog — removed in v1.0.0
 
-`{entries, diagnostics}`. Entry fields the app uses: `name`, `description`, `connector_slug`,
-`source`, `transport`, `auth_type` (`oauth`/`none`/…), `required_env: [{name, prompt, required}]`,
-`url`, `needs_install`, `installed`, `enabled`.
-
-- `required_env` does **not** say whether a variable is a secret. The gateway decides that itself.
-- Live on 2026-10-01: 65 entries, all `http`, none with `needs_install`; 55 `oauth`, 10 `none`; two
-  with `required_env` (`asana`, `n8n-official`).
-
-### Install a catalog entry — `POST /api/mcp/catalog/install`
-
-Body `{name, env, enable}`. Returns `{ok, name, background}`.
-
-- `env` may contain only variables the entry declares (400 otherwise). 404 for an unknown entry.
-- Secret values are written to `.env` **before** the entry is installed, so a failed install can
-  leave them there. A value the entry does not mark as secret (for example a server URL) is written
-  into `config.yaml` instead.
-- The server is saved as `mcp_servers.<entry name>`: an install is named after its entry.
-- **It does not reject an entry that is already configured — it overwrites it** and switches it
-  back on. `installMcpCatalogEntry` therefore reads the server list first and refuses
-  (`McpAlreadyAddedError`) when the name exists.
-- **It is slow.** After saving the entry the gateway connects to the server to list its tools
-  (`mcp_catalog._apply_tool_selection`), which can take about 40 s; a failed probe does not fail
-  the install. The app sends a fast request first and allows 45 s, like the OAuth start. Because
-  the entry is saved before the probe, a lost answer is settled by reading the catalog again.
-- A required variable that is missing fails the install with a 400 that names it.
+`GET /api/mcp/catalog` answers `{entries: [], diagnostics: []}` and
+`POST /api/mcp/catalog/install` answers 410. The app adds servers by URL only.
 
 ---
 
@@ -176,6 +154,9 @@ message in each chat re-sends the whole conversation.
   a live session. Without `confirm`, and while the gateway's `approvals.mcp_reload_confirm` is on,
   the answer is `status: "confirm_required"`.
 - The app **never** sends `always`: it writes a permanent opt-out to the gateway's `config.yaml`.
+- v1.0.0: with `session_id` the answer is `{status: "reloaded", session, unavailable: [names],
+  session_servers}`; `unavailable` lists servers that did not connect. Without a session, a broken
+  server refuses the call: `4001 mcp_servers_unavailable`, `data.detail: "did not connect: <names>"`.
 - For a session on a compute host the gateway reloads only that host and answers
   `{status: "reloaded", turn_isolation: true}`.
 - It runs on the gateway's RPC pool (`_LONG_HANDLERS`). The chat socket's request timeout is

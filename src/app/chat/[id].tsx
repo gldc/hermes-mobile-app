@@ -546,7 +546,7 @@ export default function ChatScreen() {
         break;
       }
       case 'error': {
-        // "Outside a turn" at 0.21.5: ends the turn only while waiting (the store already
+        // "Outside a turn": ends the turn only while waiting (the store already
         // decided); in streaming it is an inline notice and the turn continues (review M6).
         const p = e.payload as GatewayEventMap['error'] | undefined;
         setThinking(false);
