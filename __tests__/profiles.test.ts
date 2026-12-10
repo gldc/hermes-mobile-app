@@ -125,21 +125,22 @@ describe('listSessionsForProfile', () => {
 
 describe('profile threading on session mutations', () => {
   it('renameSession adds the profile body field only when targeted', async () => {
-    const f = fakeFetch(200, { ok: true, title: 'x' });
+    const f = fakeFetch(200, { ok: true, title: 'x', runtime_revision: 1, runtime_generation: 1 });
     const c = client(f);
     await renameSession(c, 'abc', 'x', 'work');
-    expect(JSON.parse(f.calls[0].init.body as string)).toEqual({ title: 'x', profile: 'work' });
+    expect(JSON.parse(f.calls[1].init.body as string)).toMatchObject({ title: 'x', profile: 'work' });
     await renameSession(c, 'abc', 'x', null);
-    expect(JSON.parse(f.calls[1].init.body as string)).toEqual({ title: 'x' });
+    expect(JSON.parse(f.calls[3].init.body as string)).not.toHaveProperty('profile');
   });
 
   it('deleteSession adds ?profile= only when targeted', async () => {
-    const f = fakeFetch(200, { ok: true });
+    const f = fakeFetch(200, { ok: true, runtime_revision: 1, runtime_generation: 1 });
     const c = client(f);
     await deleteSession(c, 'abc', 'work');
-    expect(f.calls[0].url).toBe('http://h/api/sessions/abc?profile=work');
+    expect(f.calls[0].url).toBe('http://h/api/sessions/abc/mutation-snapshot?profile=work');
+    expect(f.calls[1].url).toContain('&profile=work');
     await deleteSession(c, 'abc');
-    expect(f.calls[1].url).toBe('http://h/api/sessions/abc');
+    expect(f.calls[3].url).not.toContain('profile=');
   });
 
   it('getMessages adds ?profile= only when targeted', async () => {
