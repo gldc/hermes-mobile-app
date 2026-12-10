@@ -340,7 +340,7 @@ describe('stale live session id (not subscribed)', () => {
     gw.responders['session.resume'] = () => ({ session_id: 'live-2', message_count: 0, messages: [], info: {} });
     const out = await withStaleSessionRetry(
       'live-1',
-      (sid) => t.client.call('session.interrupt', { session_id: sid }),
+      (sid) => t.client.call('session.interrupt', { session_id: sid, execution_generation: 1 }),
       () => t.resumeStored(),
     );
     expect(out).toMatchObject({ seen: 'live-2' });
@@ -354,7 +354,7 @@ describe('stale live session id (not subscribed)', () => {
     const before = resumes();
     gw.responders['session.interrupt'] = () => refusal('not_found');
     await expect(
-      withStaleSessionRetry('live-1', (sid) => t.client.call('session.interrupt', { session_id: sid }), () => t.resumeStored()),
+      withStaleSessionRetry('live-1', (sid) => t.client.call('session.interrupt', { session_id: sid, execution_generation: 1 }), () => t.resumeStored()),
     ).rejects.toEqual(expect.objectContaining({ code: 4001 }));
     expect(resumes() - before).toBe(1); // exactly one resume-and-retry, then the error surfaces
   });

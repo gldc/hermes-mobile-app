@@ -219,6 +219,7 @@ export default function ChatScreen() {
       call: callGw,
       dispatch: (a) => dispatchTurn(a),
       liveSessionId: () => liveIdRef.current,
+      generation: (sid) => transportRef.current?.session.get(sid)?.executionGeneration,
       turnState: () => readTurn().turn,
       // A's transport: session.resume on the stored id, updates liveIdRef + seeds the store.
       resumeStored: () =>

@@ -159,7 +159,7 @@ describe('GatewayClient.call', () => {
   it('uses code -1 when the error frame has no code', async () => {
     const c = make();
     const sock = await connected(c);
-    const p = c.call('session.interrupt', { session_id: 's' });
+    const p = c.call('session.interrupt', { session_id: 's', execution_generation: 1 });
     sock.serverSend({ jsonrpc: '2.0', id: sock.sentFor('session.interrupt')[0].id, error: { message: 'no code' } });
     await expect(p).rejects.toMatchObject({ code: -1, message: 'no code' });
   });

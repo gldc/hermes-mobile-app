@@ -49,7 +49,9 @@ type Canonical =
   | 'prompt.submit'
   | 'approval.respond'
   | 'clarify.respond'
-  | 'clarify.lock';
+  | 'clarify.lock'
+  | 'session.interrupt'
+  | 'session.steer';
 export type GatewayRpcMethods = Omit<RpcMethods, Canonical> & Pick<CanonicalRpcMethods, Canonical>;
 
 export interface GatewayClientDeps {

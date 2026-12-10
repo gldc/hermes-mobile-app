@@ -13,6 +13,7 @@ const unsubscribed = () => new RpcError('permission_denied', 4001, { reason: 'pe
 const submitted = (session_id: string, text: string) => ({
   session_id, text, queued: true, clarify_batch: true, submission_id: expect.stringMatching(/^[0-9a-f]{32}$/),
 });
+const stale = () => new RpcError('stale_generation', 4001, { reason: 'stale_generation' });
 const gone = () => new RpcError('not_found', 4001, { reason: 'not_found' });
 
 function harness() {
@@ -38,6 +39,8 @@ function harness() {
       if (a.type === 'submit.sent' && state === 'idle') state = 'waiting';
     },
     liveSessionId: () => live,
+    // The session record: each live id has its own current generation.
+    generation: (sid) => (sid === 'live-1' ? 7 : 9),
     turnState: () => state,
     resumeStored: jest.fn(async () => {
       live = 'live-2';
@@ -66,7 +69,7 @@ describe('stop', () => {
     const out = await createTurnCommands(h.deps).stop();
     expect(out).toEqual({ ok: true });
     expect(h.actions).toEqual([{ type: 'stop.sent' }]);
-    expect(h.calls).toEqual([{ method: 'session.interrupt', params: { session_id: 'live-1' } }]);
+    expect(h.calls).toEqual([{ method: 'session.interrupt', params: { session_id: 'live-1', execution_generation: 7 } }]);
     expect(h.timers).toHaveLength(1);
     expect(h.timers[0].ms).toBe(STOP_FALLBACK_MS);
   });
@@ -75,7 +78,30 @@ describe('stop', () => {
     h.reply('session.interrupt', unsubscribed(), { status: 'interrupted' });
     expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
     expect(h.deps.resumeStored).toHaveBeenCalledTimes(1);
-    expect(h.calls.map((c) => c.params)).toEqual([{ session_id: 'live-1' }, { session_id: 'live-2' }]);
+    expect(h.calls.map((c) => c.params)).toEqual([
+      { session_id: 'live-1', execution_generation: 7 },
+      { session_id: 'live-2', execution_generation: 9 },
+    ]);
+  });
+  it('stale generation, turn still running after the resume → retries with the fresh generation', async () => {
+    const h = harness();
+    h.reply('session.interrupt', stale(), {});
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
+    expect(h.deps.resumeStored).toHaveBeenCalledTimes(1);
+    expect(h.calls[1].params).toEqual({ session_id: 'live-2', execution_generation: 9 });
+    expect(h.timers).toHaveLength(1);
+  });
+  it('stale generation and nothing running after the resume → already stopped, no retry, no error', async () => {
+    const h = harness();
+    h.reply('session.interrupt', stale());
+    (h.deps.resumeStored as jest.Mock).mockImplementationOnce(async () => {
+      h.setState('idle'); // the resume seeded running:false
+      return 'live-2';
+    });
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
+    expect(h.calls).toHaveLength(1);
+    expect(h.actions).toEqual([{ type: 'stop.sent' }]);
+    expect(h.timers).toHaveLength(0);
   });
   it('refused twice → stop.failed and an inline error', async () => {
     const h = harness();
@@ -169,7 +195,7 @@ describe('steer', () => {
     const h = harness();
     h.reply('session.steer', { status: 'queued', text: 'use tabs' });
     expect(await createTurnCommands(h.deps).steer('use tabs')).toEqual({ kind: 'steered' });
-    expect(h.calls).toEqual([{ method: 'session.steer', params: { session_id: 'live-1', text: 'use tabs' } }]);
+    expect(h.calls).toEqual([{ method: 'session.steer', params: { session_id: 'live-1', execution_generation: 7, text: 'use tabs' } }]);
   });
   it('rejected → prompt.submit with queued:true and submit.sent', async () => {
     const h = harness();
@@ -178,19 +204,29 @@ describe('steer', () => {
     expect(h.calls[1]).toEqual({ method: 'prompt.submit', params: submitted('live-1', 'x') });
     expect(h.actions).toEqual([{ type: 'submit.sent' }]);
   });
-  it('4010 (agent still building) → queued submit, never a plain submit', async () => {
+  it('stale generation, turn still running → retries the steer with the fresh generation', async () => {
     const h = harness();
-    h.reply('session.steer', new RpcError('agent not ready', 4010));
+    h.reply('session.steer', stale(), { status: 'queued', text: 'x' });
+    expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'steered' });
+    expect(h.calls[1].params).toEqual({ session_id: 'live-2', execution_generation: 9, text: 'x' });
+  });
+  it('stale generation and the turn is over → the text is queued as a new message', async () => {
+    const h = harness();
+    h.reply('session.steer', stale());
+    (h.deps.resumeStored as jest.Mock).mockImplementationOnce(async () => {
+      h.setState('idle');
+      return 'live-1';
+    });
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
-    expect(h.calls[1].params).toEqual(submitted('live-1', 'x'));
+    expect(h.calls.map((c) => c.method)).toEqual(['session.steer', 'prompt.submit']);
   });
   it('not subscribed → resume and retry the steer once', async () => {
     const h = harness();
     h.reply('session.steer', unsubscribed(), { status: 'queued', text: 'x' });
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'steered' });
     expect(h.calls.map((c) => c.params)).toEqual([
-      { session_id: 'live-1', text: 'x' },
-      { session_id: 'live-2', text: 'x' },
+      { session_id: 'live-1', execution_generation: 7, text: 'x' },
+      { session_id: 'live-2', execution_generation: 9, text: 'x' },
     ]);
   });
   it('other errors → error outcome, no submit', async () => {
