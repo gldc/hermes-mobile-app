@@ -16,6 +16,7 @@ export interface RenameResponse {
 }
 
 interface MutationSnapshot {
+  exists: boolean;
   runtime_revision: number;
   runtime_generation: number;
 }
@@ -47,6 +48,8 @@ async function mutate<T>(
 ): Promise<T> {
   const attempt = async () => {
     const snap = await client.get<MutationSnapshot>(`${sessionPath(sessionId)}/mutation-snapshot${profileQuery(profile, '?')}`);
+    // A gone session has no generation to name; sending the mutation anyway answers 422.
+    if (snap.exists === false) throw new HttpError(404, 'not_found');
     const identity = { request_id: randomId(), expected_revision: snap.runtime_revision };
     try {
       return await send(identity, snap.runtime_generation);
@@ -104,10 +107,13 @@ export function deleteSession(
   sessionId: string,
   profile?: string | null,
 ): Promise<{ ok: boolean; already_absent?: boolean }> {
-  return mutate(client, sessionId, profile, ({ request_id, expected_revision }, generation) => {
+  return mutate<{ ok: boolean; already_absent?: boolean }>(client, sessionId, profile, ({ request_id, expected_revision }, generation) => {
     const query =
       `?request_id=${request_id}&expected_revision=${expected_revision}&expected_generation=${generation}` +
       profileQuery(profile, '&');
     return client.del<{ ok: boolean; already_absent?: boolean }>(`${sessionPath(sessionId)}${query}`);
+  }).catch((e) => {
+    if (e instanceof HttpError && e.status === 404) return { ok: true, already_absent: true };
+    throw e;
   });
 }

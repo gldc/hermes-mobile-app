@@ -366,7 +366,7 @@ export default function ModelsScreen() {
         router.back(); // back to the chat; the pill updates from session.info
         break;
       case 'confirm':
-        Alert.alert('Expensive model', outcome.message, [
+        Alert.alert('Confirm model switch', outcome.message, [
           { text: 'Cancel', style: 'cancel' },
           {
             text: 'Switch anyway',

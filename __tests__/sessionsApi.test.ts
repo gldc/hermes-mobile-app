@@ -136,6 +136,17 @@ describe('deleteSession', () => {
     expect(query(f.calls[1].path)).toEqual({ profile: 'work', request_id: HEX, expected_revision: '4', expected_generation: '2' });
   });
 
+  it('a session the snapshot no longer has counts as deleted, and nothing is sent', async () => {
+    const gone = { get: async () => ({ exists: false, runtime_revision: 0, runtime_generation: null }) as any };
+    const del = jest.fn();
+    expect(await deleteSession({ ...gone, del }, 'abc')).toEqual({ ok: true, already_absent: true });
+    await expect(renameSession({ ...gone, patch: jest.fn() }, 'abc', 'x')).rejects.toMatchObject({
+      status: 404,
+      message: 'This chat no longer exists.',
+    });
+    expect(del).not.toHaveBeenCalled();
+  });
+
   it('already absent counts as deleted', async () => {
     const f = fakeClient({ ok: true, already_absent: true });
     expect(await deleteSession(f.client, 'abc')).toEqual({ ok: true, already_absent: true });
