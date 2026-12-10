@@ -90,11 +90,11 @@ describe('switchSessionModel', () => {
     expect(await switchSessionModel((async () => ({})) as any, args)).toEqual({ kind: 'ok', model: null });
   });
 
-  it('4001 (stale live id) → resumeSession once → retries with the fresh id', async () => {
+  it('a gone live id → resumeSession once → retries with the fresh id', async () => {
     const seen: string[] = [];
     const call = async (_m: string, params: any) => {
       seen.push(params.session_id);
-      if (seen.length === 1) throw new RpcError('session not found', 4001);
+      if (seen.length === 1) throw new RpcError('session not found', 4001, { reason: 'not_found' });
       return { key: 'model', value: 'openrouter/glm-5.2' };
     };
     const resumeSession = jest.fn(async () => 's2');
@@ -103,9 +103,9 @@ describe('switchSessionModel', () => {
     expect(seen).toEqual(['s1', 's2']);
   });
 
-  it('a second 4001 surfaces as an error (retry once only)', async () => {
+  it('a second refusal surfaces as an error (retry once only)', async () => {
     const call = async () => {
-      throw new RpcError('session not found', 4001);
+      throw new RpcError('session not found', 4001, { reason: 'not_found' });
     };
     const resumeSession = jest.fn(async () => 's2');
     expect(await switchSessionModel(call as any, { ...args, resumeSession })).toEqual({ kind: 'error', message: 'session not found' });

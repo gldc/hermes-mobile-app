@@ -15,7 +15,7 @@
 //      the watermark is replayed, and step 3 is skipped unless a turn ended in the gap (A1;
 //      see historyAndReplay).
 //   5. live events that arrived during 2–4 were parked; flush them in seq order, deduped.
-import type { GatewayClient } from '@/api/gatewayClient';
+import { RpcError, type GatewayClient } from '@/api/gatewayClient';
 import type { GatewayEvent, RpcMethods } from '@/vendor/hermes-gateway';
 import { backoffMs, MAX_RECONNECT_ATTEMPTS } from './reconnect';
 import { resumeRunning, type TurnAction } from './turn-controller';
@@ -27,7 +27,8 @@ export type ReconnectTrigger = 'close' | 'heartbeat' | 'foreground' | 'stop-time
 export type ReconnectPhase =
   | { kind: 'attempt'; attempt: number; max: number }
   | { kind: 'ready' }
-  | { kind: 'failed' };
+  /** `gone`: the gateway no longer has this chat, so no retry was attempted. */
+  | { kind: 'failed'; gone?: boolean };
 
 export interface OrchestratorDeps {
   client: Pick<GatewayClient, 'connect' | 'invalidate' | 'call' | 'isOpen'>;
@@ -332,7 +333,11 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
             await runSequence();
             if (!disposed) deps.onPhase?.({ kind: 'ready' });
             return;
-          } catch {
+          } catch (e) {
+            if (e instanceof RpcError && e.reason === 'not_found') {
+              if (!disposed) deps.onPhase?.({ kind: 'failed', gone: true });
+              return;
+            }
             // next attempt, longer backoff
           }
         }

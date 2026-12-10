@@ -1,3 +1,4 @@
+import { RpcError } from '../../api/gatewayClient';
 import { createReconnectOrchestrator, seedFromResume, type OrchestratorDeps, type ReconnectPhase } from '../reconnect-orchestrator';
 import { closeStreaming, createCardPinner, createItemsMirror, withCardAnchors, type CardAnchors } from '../transcript-rows';
 import { mergeRequestRows, type RequestCardState, type TurnAction } from '../turn-controller';
@@ -623,6 +624,20 @@ describe('epoch (backend restart)', () => {
     h.results['session.resume'] = [resume({ running: true })];
     await h.orch.reconnect('close');
     expect(h.client.call).not.toHaveBeenCalledWith('session.events.since', expect.anything());
+  });
+});
+
+describe('a chat the gateway no longer has', () => {
+  it('stops retrying at once and says it is gone', async () => {
+    const phases: ReconnectPhase[] = [];
+    const h = harness({ onPhase: (p) => phases.push(p) });
+    h.results['session.resume'] = [new RpcError('This chat no longer exists.', 4001, { reason: 'not_found' })];
+    await h.orch.reconnect('close');
+    expect(h.client.connect).toHaveBeenCalledTimes(1);
+    expect(phases).toEqual([
+      { kind: 'attempt', attempt: 1, max: expect.any(Number) },
+      { kind: 'failed', gone: true },
+    ]);
   });
 });
 

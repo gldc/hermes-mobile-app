@@ -2,7 +2,7 @@ import { createChatTransport, type ChatTransport } from '@/api/chat-transport';
 import { withStaleSessionRetry } from '@/api/stale-session';
 import type { GatewayEvent } from '@/vendor/hermes-gateway';
 import { installFakeWebSocketGlobal, restoreWebSocketGlobal } from './fixtures/fake-socket';
-import { createFakeGateway, HOLD, rpcErr, type FakeGateway } from './fixtures/fake-gateway';
+import { createFakeGateway, HOLD, refusal, rpcErr, type FakeGateway } from './fixtures/fake-gateway';
 import { event, serverRequest } from './fixtures/frames';
 
 beforeAll(installFakeWebSocketGlobal);
@@ -303,12 +303,12 @@ describe('events', () => {
   });
 });
 
-describe('stale live session id (4001)', () => {
+describe('stale live session id (not subscribed)', () => {
   it('resumeStored() + withStaleSessionRetry retries once with the fresh live id', async () => {
     const { gw, t, getLive } = setup();
     await t.orchestrator.start();
     let calls = 0;
-    gw.responders['session.interrupt'] = (p) => (++calls === 1 ? rpcErr(4001, 'session not found') : { status: 'interrupted', seen: p.session_id });
+    gw.responders['session.interrupt'] = (p) => (++calls === 1 ? refusal('permission_denied', { field: 'subscription' }) : { status: 'interrupted', seen: p.session_id });
     gw.responders['session.resume'] = () => ({ session_id: 'live-2', message_count: 0, messages: [], info: {} });
     const out = await withStaleSessionRetry(
       'live-1',
@@ -319,12 +319,12 @@ describe('stale live session id (4001)', () => {
     expect(getLive()).toBe('live-2');
   });
 
-  it('a second 4001 is surfaced, not retried forever', async () => {
+  it('a second refusal is surfaced, not retried forever', async () => {
     const { gw, t } = setup();
     await t.orchestrator.start();
     const resumes = () => gw.sockets.flatMap((s) => s.sentFor('session.resume')).length;
     const before = resumes();
-    gw.responders['session.interrupt'] = () => rpcErr(4001, 'session not found');
+    gw.responders['session.interrupt'] = () => refusal('not_found');
     await expect(
       withStaleSessionRetry('live-1', (sid) => t.client.call('session.interrupt', { session_id: sid }), () => t.resumeStored()),
     ).rejects.toEqual(expect.objectContaining({ code: 4001 }));

@@ -9,15 +9,36 @@ import {
   type ServerRequestHandler,
 } from '@/vendor/hermes-gateway';
 
-/** A rejected JSON-RPC call, carrying the gateway's numeric error code
- * (e.g. 4009 = session busy, 4001 = stale session) so callers can branch on it
- * without string-matching. -1 = no gateway code (timeout, socket closed, …). */
+/** `error.data` of a hermes-agent v1.0.0 refusal (gateway/session_controls.py). */
+export interface RpcErrorData {
+  reason?: string;
+  field?: string;
+  fields?: string[];
+  detail?: string;
+  revision?: number;
+  execution_generation?: number;
+}
+
+/** A rejected JSON-RPC call. v1.0.0 answers every typed refusal with code 4001, so callers branch
+ * on `reason`, never on the code or the message. -1 = no gateway code (timeout, socket closed, …). */
 export class RpcError extends Error {
-  constructor(message: string, readonly code: number) {
+  constructor(message: string, readonly code: number, readonly data?: RpcErrorData) {
     super(message);
     this.name = 'RpcError';
   }
+
+  get reason(): string | undefined {
+    return this.data?.reason;
+  }
 }
+
+/** Refusals whose message is only the reason code, in words fit for the screen. */
+const REASON_TEXT: Record<string, string> = {
+  not_found: 'This chat no longer exists.',
+  profile_mismatch: 'This profile is not available on the gateway.',
+  runtime_draining: 'The gateway is restarting — try again.',
+  storage_unavailable: "The gateway can't reach its database — try again.",
+};
 
 export interface GatewayClientDeps {
   /** Today's makeNativeSocket — no Origin header (spec §4.1, review m1). */
@@ -32,7 +53,10 @@ const WS_OPEN = 1;
 
 function toRpcError(e: unknown): RpcError {
   if (e instanceof RpcError) return e;
-  if (e instanceof JsonRpcGatewayError) return new RpcError(e.message, e.code ?? -1);
+  if (e instanceof JsonRpcGatewayError) {
+    const data = typeof e.data === 'object' && e.data !== null ? (e.data as RpcErrorData) : undefined;
+    return new RpcError(REASON_TEXT[data?.reason ?? ''] ?? e.message, e.code ?? -1, data);
+  }
   return new RpcError(e instanceof Error ? e.message : String(e), -1);
 }
 

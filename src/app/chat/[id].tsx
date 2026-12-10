@@ -480,7 +480,7 @@ export default function ChatScreen() {
       pinCardsAfterSequence();
       finalizeSubagents(); // gave up: nothing will update the card again
       setReconnectNote(null);
-      setError('Could not reconnect. Check your VPN or Wi-Fi, then reopen this chat.');
+      setError(p.gone ? 'This chat no longer exists.' : 'Could not reconnect. Check your VPN or Wi-Fi, then reopen this chat.');
     }
   }
 
@@ -633,11 +633,12 @@ export default function ChatScreen() {
         started = true;
         cardPinner.sequenceStarted();
         await t.orchestrator.start({ historyLoaded });
-      } catch {
+      } catch (e) {
         if (!cancelledRef.current) {
           // start() never reports `failed`: a card its history load recorded is pinned here (finding 6).
           handlersRef.current?.pinCardsAfterSequence();
-          setError('Could not open a live session. Check your VPN or Wi-Fi.');
+          const gone = e instanceof RpcError && e.reason === 'not_found';
+          setError(gone ? 'This chat no longer exists.' : 'Could not open a live session. Check your VPN or Wi-Fi.');
         }
       }
     })();

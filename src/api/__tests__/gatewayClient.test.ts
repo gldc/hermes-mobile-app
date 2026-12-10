@@ -127,6 +127,35 @@ describe('GatewayClient.call', () => {
     await expect(p).rejects.toMatchObject({ code: 4009, message: 'session busy' });
   });
 
+  it('carries the typed refusal: error.data and its reason', async () => {
+    const c = make();
+    const sock = await connected(c);
+    const p = c.call('session.create', {});
+    sock.serverSend({
+      jsonrpc: '2.0',
+      id: sock.sentFor('session.create')[0].id,
+      error: { code: 4001, message: 'revision_conflict', data: { reason: 'revision_conflict', revision: 4, execution_generation: 2 } },
+    });
+    await expect(p).rejects.toMatchObject({
+      code: 4001,
+      reason: 'revision_conflict',
+      data: { reason: 'revision_conflict', revision: 4, execution_generation: 2 },
+    });
+  });
+
+  it.each([
+    ['not_found', 'This chat no longer exists.'],
+    ['runtime_draining', 'The gateway is restarting — try again.'],
+    ['storage_unavailable', "The gateway can't reach its database — try again."],
+    ['profile_mismatch', 'This profile is not available on the gateway.'],
+  ])('%s reads as plain words, and keeps its reason', async (reason, text) => {
+    const c = make();
+    const sock = await connected(c);
+    const p = c.call('session.create', {});
+    sock.serverSend({ jsonrpc: '2.0', id: sock.sentFor('session.create')[0].id, error: { code: 4001, message: reason, data: { reason } } });
+    await expect(p).rejects.toMatchObject({ reason, message: text });
+  });
+
   it('uses code -1 when the error frame has no code', async () => {
     const c = make();
     const sock = await connected(c);

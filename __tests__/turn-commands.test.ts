@@ -8,6 +8,9 @@ import {
 } from '../src/lib/turn-commands';
 import type { TurnAction, TurnState } from '../src/lib/turn-controller';
 
+const unsubscribed = () => new RpcError('permission_denied', 4001, { reason: 'permission_denied', field: 'subscription' });
+const gone = () => new RpcError('not_found', 4001, { reason: 'not_found' });
+
 function harness() {
   const calls: Array<{ method: string; params: unknown }> = [];
   const actions: TurnAction[] = [];
@@ -62,16 +65,16 @@ describe('stop', () => {
     expect(h.timers).toHaveLength(1);
     expect(h.timers[0].ms).toBe(STOP_FALLBACK_MS);
   });
-  it('4001 → resumes the stored id and retries once on the new live id', async () => {
+  it('not subscribed → resumes the stored id and retries once on the new live id', async () => {
     const h = harness();
-    h.reply('session.interrupt', new RpcError('session not found', 4001), { status: 'interrupted' });
+    h.reply('session.interrupt', unsubscribed(), { status: 'interrupted' });
     expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
     expect(h.deps.resumeStored).toHaveBeenCalledTimes(1);
     expect(h.calls.map((c) => c.params)).toEqual([{ session_id: 'live-1' }, { session_id: 'live-2' }]);
   });
-  it('4001 twice → stop.failed and an inline error', async () => {
+  it('refused twice → stop.failed and an inline error', async () => {
     const h = harness();
-    h.reply('session.interrupt', new RpcError('gone', 4001), new RpcError('gone again', 4001));
+    h.reply('session.interrupt', gone(), new RpcError('gone again', 4001, { reason: 'not_found' }));
     const out = await createTurnCommands(h.deps).stop();
     expect(out).toEqual({ ok: false, message: 'gone again' });
     expect(h.actions).toEqual([{ type: 'stop.sent' }, { type: 'stop.failed' }]);
@@ -176,9 +179,9 @@ describe('steer', () => {
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
     expect(h.calls[1].params).toEqual({ session_id: 'live-1', text: 'x', queued: true });
   });
-  it('4001 → resume and retry the steer once', async () => {
+  it('not subscribed → resume and retry the steer once', async () => {
     const h = harness();
-    h.reply('session.steer', new RpcError('stale', 4001), { status: 'queued', text: 'x' });
+    h.reply('session.steer', unsubscribed(), { status: 'queued', text: 'x' });
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'steered' });
     expect(h.calls.map((c) => c.params)).toEqual([
       { session_id: 'live-1', text: 'x' },
