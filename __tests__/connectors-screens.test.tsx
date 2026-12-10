@@ -616,6 +616,24 @@ describe('Connectors list — reload', () => {
     expect(getMcpChangePending()).toBe(true);
   });
 
+  it('a failed reload still re-reads the list and status, so the status lines are current', async () => {
+    reloadOutcome = { kind: 'error', message: 'Connectors did not connect: linear' };
+    publishSessionMcpTarget(owner, target(true));
+    markMcpChanged();
+    await open('/connectors');
+    const listBefore = mockList.mock.calls.length;
+    const statusBefore = statusCalls;
+    await act(async () => {
+      await fireEvent.press(reloadButton());
+    });
+    await answerAlert('Reload');
+    await flush();
+    expect(mockList.mock.calls.length).toBeGreaterThan(listBefore);
+    expect(statusCalls).toBeGreaterThan(statusBefore);
+    expect(screen.getByText('Connectors did not connect: linear')).toBeTruthy();
+    expect(banner()).toBeTruthy();
+  });
+
   it('a reload that never answered is reported as unknown, and the banner stays', async () => {
     reloadOutcome = { kind: 'unknown' };
     publishSessionMcpTarget(owner, target(true));

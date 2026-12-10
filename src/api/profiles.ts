@@ -77,6 +77,15 @@ export interface ProfileSessionsResponse extends SessionListResponse {
 
 export const SESSIONS_PAGE_SIZE = 40;
 
+/** A sent photo as the gateway persists it: `@image:<path>`, sometimes followed by
+ * "[screenshot]". A preview has its newlines collapsed to spaces and may cut the path short. */
+const PHOTO_REF = /@image:\S+(?: \[screenshot\])?/g;
+
+const withPhotoPreviews = <T extends SessionListResponse>(res: T): T => ({
+  ...res,
+  sessions: res.sessions.map((s) => (s.preview ? { ...s, preview: s.preview.replace(PHOTO_REF, '[Photo]') } : s)),
+});
+
 /** List sessions for the current selection: no selection → the backend's own
  * profile via GET /api/sessions (richest enrichment); a named profile → the
  * cross-profile aggregate GET /api/profiles/sessions (reads that profile's
@@ -87,10 +96,12 @@ export function listSessionsForProfile(
   offset = 0,
   archived: 'exclude' | 'only' = 'exclude',
 ): Promise<SessionListResponse> {
-  if (!profile) return r.listSessions(offset, archived);
+  if (!profile) return r.listSessions(offset, archived).then(withPhotoPreviews);
   const arch = archived === 'only' ? '&archived=only' : '';
-  return r.get<ProfileSessionsResponse>(
-    `/api/profiles/sessions?profile=${encodeURIComponent(profile)}` +
-      `&limit=${SESSIONS_PAGE_SIZE}&offset=${offset}&order=recent${arch}`,
-  );
+  return r
+    .get<ProfileSessionsResponse>(
+      `/api/profiles/sessions?profile=${encodeURIComponent(profile)}` +
+        `&limit=${SESSIONS_PAGE_SIZE}&offset=${offset}&order=recent${arch}`,
+    )
+    .then(withPhotoPreviews);
 }

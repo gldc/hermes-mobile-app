@@ -174,9 +174,7 @@ export default function ConnectorsScreen() {
     setReloading(false);
     if (outcome.kind === 'error') {
       setReloadNote({ tone: 'error', text: outcome.message });
-      return;
-    }
-    if (outcome.kind === 'unknown') {
+    } else if (outcome.kind === 'unknown') {
       setReloadNote({
         tone: 'error',
         text: 'The connection dropped during the reload, so its result is unknown. Check the status lines.',
