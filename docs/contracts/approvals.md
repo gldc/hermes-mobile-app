@@ -14,7 +14,15 @@ mean "resume and retry" (`src/api/stale-session.ts`).
 
 `prompt.submit {session_id, text, submission_id, queued: true, clarify_batch: true}`.
 The gateway runs a `submission_id` once: resending it after an unknown outcome is safe.
-`status: "terminal"` means that submission already ran.
+`status: "terminal"` means that submission already ran. The app reuses an id only for the same
+session, text and photo, for 60 s, and drops it once `session.resume` shows it in `pending[].input_id`
+or a message's `display_metadata.submission_id`.
+
+An attached photo is held per socket. A retry on the same socket must not attach it again; a
+retry on a new socket must, or it is refused with `admission_conflict`.
+
+`prompt.cancel {session_id, admission_id}` retires a queued submission (and interrupts it if it
+started). Its `message.complete` carries `outcome: "cancelled"` and no `status`.
 
 ## Approvals (and clarify from turns without `clarify_batch`)
 
@@ -30,8 +38,10 @@ clarify.request  {"kind": "clarify", "prompt_id", "execution_generation", "quest
 clarify.respond  {"session_id", "execution_generation", "prompt_id", "answer"}
 ```
 
-- `approval.settled` / `clarify.settled` follow when a prompt closes, for any reason. A replayed
-  request is always followed by its settled event.
+- `approval.settled` / `clarify.settled` follow when a prompt closes. For a timed-out approval it
+  only arrives when the turn ends, so the app closes the card itself after `timeout_s`.
+- A replayed request with `seq` at or below a resume's `last_sequence` is ignored: that resume's
+  `prompts` already lists whatever is still open. Any open card it does not list is closed.
 - A late answer is refused with `stale_generation`; the card reads "No longer open".
 - The app renders only the `choices` offered. `session` and `always` sit behind "More options",
   and `always` asks first because it persists to the gateway's `config.yaml`.

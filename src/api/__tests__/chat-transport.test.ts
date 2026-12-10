@@ -372,3 +372,38 @@ describe('stale live session id (not subscribed)', () => {
     expect(resumes() - before).toBe(1); // exactly one resume-and-retry, then the error surfaces
   });
 });
+
+describe('submitter', () => {
+  it('a resume that lists the unconfirmed send makes the next one a new message', async () => {
+    const { gw, t } = setup();
+    await t.orchestrator.start();
+    gw.responders['prompt.submit'] = () => HOLD;
+    const first = t.submitter.send('live-1', 'continue');
+    await settle();
+    const id = gw.current().sentFor('prompt.submit')[0].params!.submission_id;
+    gw.responders['session.resume'] = () => ({
+      session_id: 'live-1', message_count: 0, messages: [], info: {}, running: true, pending: [{ input_id: id }],
+    });
+    gw.current().drop();
+    await expect(first).rejects.toThrow();
+    await settle(10);
+    gw.responders['prompt.submit'] = () => ({ status: 'queued', admission_id: 'a2' });
+    await t.submitter.send('live-1', 'continue');
+    expect(gw.current().sentFor('prompt.submit')[0].params!.submission_id).not.toBe(id);
+  });
+
+  it('attaches the photo again after a reconnect', async () => {
+    const { gw, t } = setup();
+    await t.orchestrator.start();
+    const attach = jest.fn(async () => {});
+    gw.responders['prompt.submit'] = () => HOLD;
+    const first = t.submitter.send('live-1', 'look', { key: 'AAAA', attach });
+    await settle();
+    gw.current().drop();
+    await expect(first).rejects.toThrow();
+    await settle(10);
+    gw.responders['prompt.submit'] = () => ({ status: 'queued', admission_id: 'a2' });
+    await t.submitter.send('live-1', 'look', { key: 'AAAA', attach });
+    expect(attach).toHaveBeenCalledTimes(2);
+  });
+});

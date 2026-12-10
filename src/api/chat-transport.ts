@@ -13,6 +13,7 @@ import { createRequestRouter } from '@/lib/request-router';
 import { turnActionFor, type RequestCardState } from '@/lib/turn-controller';
 import { createTurnStore, type TurnStore } from '@/lib/turn-store';
 import { createSessionState, type SessionState } from '@/lib/session-state';
+import { createSubmitter, type Submitter } from '@/lib/submit';
 import { GatewayClient, type GatewayRpcMethods } from './gatewayClient';
 
 type ResumeResult = GatewayRpcMethods['session.resume']['result'];
@@ -44,6 +45,8 @@ export interface ChatTransport {
   /** Each live session's execution generation and revision (v1.0.0 fences controls on them). */
   session: SessionState;
   orchestrator: ReconnectOrchestrator;
+  /** The chat's one `prompt.submit` path. */
+  submitter: Submitter;
   /** session.resume on the stored id → fresh live id (the stale-session recovery). */
   resumeStored(): Promise<string>;
   dispose(): void;
@@ -54,8 +57,15 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
   const store = createTurnStore();
   const registry = createRequestRegistry();
   const session = createSessionState();
+  let connection = 0;
+  const submitter = createSubmitter({
+    call: (method, params) => client.call(method, params),
+    resumeStored: () => resumeStored(),
+    connection: () => connection,
+  });
   const onResumed = (res: ResumeResult) => {
     session.note(res.session_id, res);
+    submitter.observe(res);
     opts.onResumed?.(res);
   };
   const router = createRequestRouter({
@@ -96,9 +106,22 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
     orchestrator.onLiveEvent(e);
   });
   client.onState((s) => {
+    if (s === 'open') connection++;
     // start()'s caller owns a failure this reconnect may join; reconnect's own attempts never reject.
     if (s === 'closed') orchestrator.reconnect('close').catch(() => {});
   });
+
+  async function resumeStored(): Promise<string> {
+    const res = await client.call('session.resume', opts.resumeParams());
+    orchestrator.noteEpoch(res.session_id, res.replay_epoch);
+    seedFromResume(res, {
+      onLiveSessionId: opts.onLiveSessionId,
+      onResumed,
+      onPrompts: (prompts, seq) => router.receivePrompts(prompts, seq),
+      dispatch: store.dispatch,
+    });
+    return res.session_id;
+  }
 
   let disposed = false;
   return {
@@ -107,17 +130,8 @@ export function createChatTransport(opts: ChatTransportOptions): ChatTransport {
     registry,
     session,
     orchestrator,
-    async resumeStored() {
-      const res = await client.call('session.resume', opts.resumeParams());
-      orchestrator.noteEpoch(res.session_id, res.replay_epoch);
-      seedFromResume(res, {
-        onLiveSessionId: opts.onLiveSessionId,
-        onResumed,
-        onPrompts: (prompts, seq) => router.receivePrompts(prompts, seq),
-        dispatch: store.dispatch,
-      });
-      return res.session_id;
-    },
+    submitter,
+    resumeStored,
     dispose() {
       if (disposed) return;
       disposed = true;

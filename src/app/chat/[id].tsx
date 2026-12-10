@@ -66,7 +66,6 @@ import {
   withCardAnchors,
   type CardAnchors,
 } from '@/lib/transcript-rows';
-import { createSubmitter, type Submit } from '@/lib/submit';
 import { completionEffects, createTurnCommands, restoreSteerText, type TurnCommands } from '@/lib/turn-commands';
 import {
   completeStatus,
@@ -218,6 +217,12 @@ export default function ChatScreen() {
   function commands(): TurnCommands {
     commandsRef.current ??= createTurnCommands({
       call: callGw,
+      // The transport's submitter: the composer sends through the same one.
+      submitter: {
+        send: (sid, text) =>
+          transportRef.current?.submitter.send(sid, text) ?? Promise.reject(new RpcError('Not connected.', -1)),
+        queuedAdmission: () => transportRef.current?.submitter.queuedAdmission() ?? Promise.resolve(null),
+      },
       dispatch: (a) => dispatchTurn(a),
       liveSessionId: () => liveIdRef.current,
       generation: (sid) => transportRef.current?.session.get(sid)?.executionGeneration,
@@ -238,16 +243,6 @@ export default function ChatScreen() {
   async function reloadHistory(): Promise<void> {
     const stored = storedIdRef.current;
     if (stored) await handlersRef.current?.loadHistory(stored);
-  }
-  // One submitter per screen: it remembers the id of a send whose outcome is unknown.
-  const submitRef = useRef<Submit | null>(null);
-  function submit(sessionId: string, text: string) {
-    submitRef.current ??= createSubmitter({
-      call: callGw,
-      resumeStored: () =>
-        transportRef.current?.resumeStored() ?? Promise.reject(new RpcError('Not connected.', -1)),
-    });
-    return submitRef.current(sessionId, text);
   }
   // Unmount: cancel a pending 15 s stop fallback so it never reconnects a dead screen.
   useEffect(() => () => commandsRef.current?.dispose(), []);
@@ -829,8 +824,11 @@ export default function ChatScreen() {
       const sid = liveIdRef.current;
       // prompt.submit has no image params — stage the photo server-side first;
       // the next submit drains the attached-images queue (docs/contracts/attachments.md).
-      if (image) await t.client.call('image.attach_bytes', buildAttachParams(sid, image));
-      const { alreadyDone } = await submit(sid, text);
+      const photo = image && {
+        key: image.base64,
+        attach: (s: string) => t.client.call('image.attach_bytes', buildAttachParams(s, image)),
+      };
+      const { alreadyDone } = await t.submitter.send(sid, text, photo ?? undefined);
       if (alreadyDone) {
         dispatchTurn({ type: 'submit.finished' }); // no turn events will follow
         setThinking(false);

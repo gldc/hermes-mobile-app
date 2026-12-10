@@ -109,7 +109,8 @@ The app targets hermes-agent v1.0.0 only: no paths for older gateways.
 - Each session has an execution generation and revision (`src/lib/session-state.ts`); stop,
   steer, prompt answers and `session.mutate` name them.
 - `session.create` sends `source:"tui"`; `prompt.submit` sends `submission_id`, `queued:true`,
-  `clarify_batch:true` (`src/lib/submit.ts`).
+  `clarify_batch:true` (`src/lib/submit.ts`). One submitter per chat
+  (`ChatTransport.submitter`); never create a second.
 - Approvals (and other clients' clarifies) are events answered by `approval.respond` /
   `clarify.respond`; the app's own clarifies, sudo and secret are server→client requests
   answered on the socket, never -32601. docs/contracts/approvals.md.
@@ -124,7 +125,8 @@ The app targets hermes-agent v1.0.0 only: no paths for older gateways.
   interrupted…", exact texts in docs/contracts/sessions-extra.md); `historyToItems` turns it into
   the "Stopped" marker. A stop at any other point cannot be told from the rows, so that marker
   does not survive a reload.
-- Stop = `session.interrupt` (turn ends via `message.complete status:interrupted`); steer =
+- Stop = `session.interrupt` (turn ends via `message.complete status:interrupted`), or
+  `prompt.cancel` while our message has not started; steer =
   `session.steer` mid-turn, falling back to a queued submit when the turn is over. Turn state is
   server-driven (`turn-controller`), not set from the composer.
 - Request cards live in the turn store, outside `items`, anchored to a transcript key. An OPEN

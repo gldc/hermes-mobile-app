@@ -7,6 +7,7 @@ import {
   type TurnCommandDeps,
 } from '../src/lib/turn-commands';
 import type { TurnAction, TurnState } from '../src/lib/turn-controller';
+import { createSubmitter } from '../src/lib/submit';
 
 const unsubscribed = () => new RpcError('permission_denied', 4001, { reason: 'permission_denied', field: 'subscription' });
 /** What every submit carries at v1.0.0. */
@@ -25,6 +26,10 @@ function harness() {
   let live = 'live-1';
   const onCall: Array<(method: string) => void> = [];
   const deps: TurnCommandDeps = {
+    submitter: {
+      send: (...a) => submitter.send(...a),
+      queuedAdmission: () => submitter.queuedAdmission(),
+    },
     call: (async (method: string, params: unknown) => {
       calls.push({ method, params });
       onCall.forEach((f) => f(method));
@@ -56,11 +61,54 @@ function harness() {
       };
     },
   };
+  const submitter = createSubmitter(deps);
   const reply = (method: string, ...values: unknown[]) => {
     replies[method] = values;
   };
-  return { deps, calls, actions, timers, reply, onCall, setState: (s: TurnState) => (state = s) };
+  return { deps, submitter, calls, actions, timers, reply, onCall, setState: (s: TurnState) => (state = s) };
 }
+
+describe('one submitter for the composer and the steer fallback', () => {
+  it('a Send after a steer fallback timed out repeats its id, so the message cannot run twice', async () => {
+    const h = harness();
+    h.reply('session.steer', { status: 'rejected' });
+    h.reply('prompt.submit', new RpcError('request timed out', -1));
+    expect(await createTurnCommands(h.deps).steer('go on')).toMatchObject({ kind: 'error' });
+    await h.submitter.send('live-1', 'go on'); // the composer's Send
+    const ids = h.calls.filter((c) => c.method === 'prompt.submit').map((c) => (c.params as { submission_id: string }).submission_id);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+  });
+});
+
+describe('stop on a message that has not started', () => {
+  it('cancels that admission instead of interrupting', async () => {
+    const h = harness();
+    h.reply('prompt.submit', { status: 'queued', admission_id: 'adm-1' });
+    h.reply('prompt.cancel', { status: 'terminal', outcome: 'cancelled', admission_id: 'adm-1' });
+    await h.submitter.send('live-1', 'hi');
+    h.setState('waiting');
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
+    expect(h.calls.slice(1)).toEqual([{ method: 'prompt.cancel', params: { session_id: 'live-1', admission_id: 'adm-1' } }]);
+    expect(h.actions).toEqual([{ type: 'stop.sent' }]);
+  });
+  it('a failed cancel is reported', async () => {
+    const h = harness();
+    h.reply('prompt.submit', { status: 'queued', admission_id: 'adm-1' });
+    h.reply('prompt.cancel', new RpcError('boom', -1));
+    await h.submitter.send('live-1', 'hi');
+    h.setState('waiting');
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: false, message: 'boom' });
+    expect(h.actions.at(-1)).toEqual({ type: 'stop.failed' });
+  });
+  it('a streaming turn is still interrupted', async () => {
+    const h = harness();
+    h.reply('prompt.submit', { status: 'queued', admission_id: 'adm-1' });
+    await h.submitter.send('live-1', 'hi');
+    await createTurnCommands(h.deps).stop();
+    expect(h.calls.at(-1)?.method).toBe('session.interrupt');
+  });
+});
 
 describe('stop', () => {
   it('goes to stopping, interrupts the live session, ignores the result, arms the 15 s fallback', async () => {

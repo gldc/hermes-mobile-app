@@ -4,13 +4,15 @@
 // gateway call, the turn dispatch and the reconnect trigger; nothing here touches React.
 import { RpcError, type GatewayClient } from '@/api/gatewayClient';
 import { withStaleSessionRetry } from '@/api/stale-session'; // A: the one 4001 rule (resume + retry once)
-import { createSubmitter } from './submit';
+import type { Submitter } from './submit';
 import type { CompleteStatus, TurnAction, TurnState } from './turn-controller';
 
 export const STOP_FALLBACK_MS = 15_000;
 
 export interface TurnCommandDeps {
   call: GatewayClient['call'];
+  /** The chat's one submitter, shared with the composer. */
+  submitter: Pick<Submitter, 'send' | 'queuedAdmission'>;
   dispatch: (a: TurnAction) => void;
   liveSessionId: () => string | null;
   /** The session's current execution generation (the transport's record). Stop and steer name it,
@@ -58,7 +60,6 @@ export function completionEffects(
 }
 
 export function createTurnCommands(deps: TurnCommandDeps): TurnCommands {
-  const submit = createSubmitter(deps);
   let cancelFallback: (() => void) | null = null;
   const clearFallback = () => {
     cancelFallback?.();
@@ -77,9 +78,24 @@ export function createTurnCommands(deps: TurnCommandDeps): TurnCommands {
   }
 
   async function submitQueued(text: string): Promise<void> {
-    const { alreadyDone } = await submit(liveId(), text);
+    const { alreadyDone } = await deps.submitter.send(liveId(), text);
     if (alreadyDone) await deps.reloadHistory();
     else deps.dispatch({ type: 'submit.sent' });
+  }
+
+  async function interruptTurn(sid: string): Promise<void> {
+    // An unknown generation is sent as 0, which the gateway refuses as stale: we then resume.
+    const interrupt = (id: string) =>
+      deps.call('session.interrupt', { session_id: id, execution_generation: deps.generation(id) ?? 0 });
+    try {
+      // The result is ignored: it succeeds for an idle session too.
+      await withStaleSessionRetry(sid, interrupt, deps.resumeStored);
+    } catch (e) {
+      if (!isStale(e)) throw e;
+      const fresh = await deps.resumeStored(); // re-seeds the generation and the turn state
+      if (deps.turnState() === 'idle') return; // already stopped
+      await interrupt(fresh);
+    }
   }
 
   async function stop(): Promise<StopOutcome> {
@@ -90,19 +106,16 @@ export function createTurnCommands(deps: TurnCommandDeps): TurnCommands {
     const sid = deps.liveSessionId();
     if (!sid) return { ok: false, message: 'Not connected.' };
     deps.dispatch({ type: 'stop.sent' });
-    // An unknown generation is sent as 0, which the gateway refuses as stale: we then resume.
-    const interrupt = (id: string) =>
-      deps.call('session.interrupt', { session_id: id, execution_generation: deps.generation(id) ?? 0 });
     try {
-      try {
-        // The result is ignored: it succeeds for an idle session too.
-        await withStaleSessionRetry(sid, interrupt, deps.resumeStored);
-      } catch (e) {
-        if (!isStale(e)) throw e;
-        const fresh = await deps.resumeStored(); // re-seeds the generation and the turn state
-        if (deps.turnState() === 'idle') return { ok: true }; // already stopped
-        await interrupt(fresh);
+      // A message that has not started has no turn to interrupt: cancel its admission (the
+      // gateway interrupts it if it started meanwhile). No `hold_queue`: we cannot release one.
+      const queued = state === 'waiting' ? await deps.submitter.queuedAdmission() : null;
+      if (queued) {
+        await onLiveSession((id) => deps.call('prompt.cancel', { session_id: id, admission_id: queued }));
+      } else {
+        await interruptTurn(sid);
       }
+      if (deps.turnState() === 'idle') return { ok: true };
     } catch (e) {
       deps.dispatch({ type: 'stop.failed' });
       return { ok: false, message: messageOf(e, 'Could not stop the response.') };

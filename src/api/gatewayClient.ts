@@ -47,6 +47,7 @@ type Canonical =
   | 'session.create'
   | 'session.resume'
   | 'prompt.submit'
+  | 'prompt.cancel'
   | 'approval.respond'
   | 'clarify.respond'
   | 'clarify.lock'
