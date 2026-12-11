@@ -127,10 +127,39 @@ describe('GatewayClient.call', () => {
     await expect(p).rejects.toMatchObject({ code: 4009, message: 'session busy' });
   });
 
+  it('carries the typed refusal: error.data and its reason', async () => {
+    const c = make();
+    const sock = await connected(c);
+    const p = c.call('session.create', {});
+    sock.serverSend({
+      jsonrpc: '2.0',
+      id: sock.sentFor('session.create')[0].id,
+      error: { code: 4001, message: 'revision_conflict', data: { reason: 'revision_conflict', revision: 4, execution_generation: 2 } },
+    });
+    await expect(p).rejects.toMatchObject({
+      code: 4001,
+      reason: 'revision_conflict',
+      data: { reason: 'revision_conflict', revision: 4, execution_generation: 2 },
+    });
+  });
+
+  it.each([
+    ['not_found', 'This chat no longer exists.'],
+    ['runtime_draining', 'The gateway is restarting — try again.'],
+    ['storage_unavailable', "The gateway can't reach its database — try again."],
+    ['profile_mismatch', 'This profile is not available on the gateway.'],
+  ])('%s reads as plain words, and keeps its reason', async (reason, text) => {
+    const c = make();
+    const sock = await connected(c);
+    const p = c.call('session.create', {});
+    sock.serverSend({ jsonrpc: '2.0', id: sock.sentFor('session.create')[0].id, error: { code: 4001, message: reason, data: { reason } } });
+    await expect(p).rejects.toMatchObject({ reason, message: text });
+  });
+
   it('uses code -1 when the error frame has no code', async () => {
     const c = make();
     const sock = await connected(c);
-    const p = c.call('session.interrupt', { session_id: 's' });
+    const p = c.call('session.interrupt', { session_id: 's', execution_generation: 1 });
     sock.serverSend({ jsonrpc: '2.0', id: sock.sentFor('session.interrupt')[0].id, error: { message: 'no code' } });
     await expect(p).rejects.toMatchObject({ code: -1, message: 'no code' });
   });
@@ -185,22 +214,6 @@ describe('GatewayClient events and server requests', () => {
       expect(JSON.stringify(s.mock.calls)).not.toContain('hunter2-secret');
       s.mockRestore();
     }
-  });
-});
-
-describe('0.20.4 legacy gateway', () => {
-  it('survives a ready without heartbeat/replay_epoch and a -32601 for client.capabilities', async () => {
-    const c = make();
-    const events: string[] = [];
-    c.onEvent((e) => events.push(e.type));
-    const sock = await connected(c, gatewayReady());
-    sock.replyError('client.capabilities', -32601, 'unknown method');
-    sock.serverSend(event('approval.request', { command: 'rm -rf build' }, { session_id: 'live-1' }));
-    const p = c.call('approval.respond', { session_id: 'live-1', choice: 'once' });
-    sock.reply('approval.respond', { resolved: 1 });
-    await expect(p).resolves.toEqual({ resolved: 1 });
-    expect(events).toEqual(['gateway.ready', 'approval.request']);
-    expect(c.isOpen).toBe(true);
   });
 });
 

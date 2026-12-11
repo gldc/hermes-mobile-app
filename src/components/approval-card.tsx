@@ -69,17 +69,12 @@ function ResolvedRow({ card, colors }: { card: RequestCardState; colors: ThemeCo
   );
 }
 
-/**
- * Dangerous-command approval. 0.21.5 (`approval` server request): every pending card is actionable.
- * Legacy 0.20.4 (`approval.request` event): FIFO — only the oldest is `actionable`.
- */
+/** Dangerous-command approval. Each pending prompt is answered on its own. */
 export function ApprovalCard({
   card,
-  actionable,
   onRespond,
 }: {
   card: RequestCardState;
-  actionable: boolean;
   onRespond: (choice: ApprovalResult['choice']) => void;
 }) {
   const { colors } = useTheme();
@@ -87,7 +82,6 @@ export function ApprovalCard({
   const extra = approvalChoices(card.params);
   const hasMore = extra.session || extra.always;
   const pending = card.status === 'pending' || card.status === 'answering';
-  const canAct = card.status === 'pending' && actionable;
 
   function respond(choice: ApprovalResult['choice']) {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
@@ -159,32 +153,26 @@ export function ApprovalCard({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Deny, block this command"
-              accessibilityState={{ disabled: !canAct }}
-              disabled={!canAct}
               onPress={() => respond('deny')}
               style={({ pressed }) => ({
                 flex: 1, minHeight: 44, paddingVertical: 8, alignItems: 'center', justifyContent: 'center',
                 borderRadius: 12, borderCurve: 'continuous', borderWidth: 1, borderColor: colors.danger,
-                opacity: !canAct ? 0.45 : pressed ? 0.6 : 1,
+                opacity: pressed ? 0.6 : 1,
               })}
             >
               <Text style={{ color: colors.danger, fontSize: 15.5, fontWeight: '600' }}>Deny</Text>
             </Pressable>
-            {/* Disabled (waiting its FIFO turn): surface + secondary text, not a faded accent (sim S1 V7). */}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Approve, run this command once"
-              accessibilityState={{ disabled: !canAct }}
-              disabled={!canAct}
               onPress={() => respond('once')}
               style={({ pressed }) => ({
                 flex: 1, minHeight: 44, paddingVertical: 8, alignItems: 'center', justifyContent: 'center',
                 borderRadius: 12, borderCurve: 'continuous',
-                borderWidth: canAct ? 0 : 1, borderColor: colors.border,
-                backgroundColor: !canAct ? colors.surface : pressed ? colors.accentPressed : colors.accent,
+                backgroundColor: pressed ? colors.accentPressed : colors.accent,
               })}
             >
-              <Text style={{ color: canAct ? colors.onAccent : colors.textDim, fontSize: 15.5, fontWeight: '700' }}>Approve</Text>
+              <Text style={{ color: colors.onAccent, fontSize: 15.5, fontWeight: '700' }}>Approve</Text>
             </Pressable>
           </View>
           {hasMore ? (
@@ -192,22 +180,17 @@ export function ApprovalCard({
               accessibilityRole="button"
               accessibilityLabel="More approval options"
               accessibilityHint="Allow for this session or always"
-              accessibilityState={{ disabled: !canAct }}
-              disabled={!canAct}
               hitSlop={8}
               onPress={openMore}
               style={({ pressed }) => ({
                 alignSelf: 'center', minHeight: 44, paddingHorizontal: 12,
                 flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4,
-                opacity: !canAct ? 0.45 : pressed ? 0.6 : 1,
+                opacity: pressed ? 0.6 : 1,
               })}
             >
               <Text style={{ color: colors.textDim, fontSize: 13.5, fontWeight: '600' }}>More options</Text>
               <Icon sf="chevron.down" size={11} color={colors.textDim} />
             </Pressable>
-          ) : null}
-          {!canAct && card.legacy ? (
-            <Text style={{ color: colors.textFaint, fontSize: 12.5 }}>Waiting for the earlier approval above…</Text>
           ) : null}
         </>
       ) : (

@@ -2,7 +2,7 @@ import { createChatTransport, type ChatTransport } from '@/api/chat-transport';
 import { withStaleSessionRetry } from '@/api/stale-session';
 import type { GatewayEvent } from '@/vendor/hermes-gateway';
 import { installFakeWebSocketGlobal, restoreWebSocketGlobal } from './fixtures/fake-socket';
-import { createFakeGateway, HOLD, rpcErr, type FakeGateway } from './fixtures/fake-gateway';
+import { createFakeGateway, HOLD, refusal, type FakeGateway } from './fixtures/fake-gateway';
 import { event, serverRequest } from './fixtures/frames';
 
 beforeAll(installFakeWebSocketGlobal);
@@ -14,6 +14,8 @@ async function settle(n = 6) {
 }
 
 const CLARIFY = { session_id: 'live-1', questions: [{ qid: 'q0', question: 'Which?', choices: ['a', 'b'], multi_select: false }] };
+
+const APPROVAL = { kind: 'approval', prompt_id: 'p1', execution_generation: 1, command: 'rm -rf build', description: 'recursive delete', choices: ['once', 'deny'] };
 
 let live: ChatTransport[] = [];
 afterEach(() => {
@@ -47,6 +49,36 @@ function setup(opts: { stored?: string | null; history?: () => Promise<void>; on
   return { gw, t, applied, historyCalls, getLive: () => liveId, setStored: (s: string) => (stored = s) };
 }
 
+describe('session state record', () => {
+  it('takes generation and revision from the resume result, then from event frames', async () => {
+    const { gw, t } = setup();
+    gw.responders['session.resume'] = () => ({
+      session_id: 'live-1', message_count: 0, messages: [], info: {}, running: false, revision: 4, execution_generation: 2,
+    });
+    await t.orchestrator.start();
+    expect(t.session.get('live-1')).toEqual({ executionGeneration: 2, revision: 4 });
+    gw.current().serverSend({
+      jsonrpc: '2.0', method: 'event',
+      params: { type: 'message.start', session_id: 'live-1', seq: 1, execution_generation: 3, payload: {} },
+    });
+    gw.current().serverSend(event('session.info', { revision: 5, execution_generation: 3, running: false }, { session_id: 'live-1', seq: 2 }));
+    expect(t.session.get('live-1')).toEqual({ executionGeneration: 3, revision: 5 });
+  });
+});
+
+describe('replay epoch', () => {
+  it("a reconnect asks for replay with the epoch the session's resume reported", async () => {
+    const { gw, t } = setup();
+    gw.responders['session.resume'] = () => ({ session_id: 'live-1', message_count: 0, messages: [], info: {}, running: true, replay_epoch: 'e7' });
+    gw.responders['session.events.since'] = () => ({ events: [], latest_seq: 1, truncated: false, count: 0, epoch: 'e7' });
+    await t.orchestrator.start();
+    gw.current().serverSend(event('message.start', {}, { session_id: 'live-1', seq: 1 }));
+    gw.current().drop();
+    await settle(10);
+    expect(gw.current().sentFor('session.events.since')[0].params).toMatchObject({ session_id: 'live-1', replay_epoch: 'e7' });
+  });
+});
+
 describe('handshake', () => {
   it('frame order on the wire: client.capabilities before session.resume', async () => {
     const { gw, t } = setup();
@@ -61,17 +93,16 @@ describe('server requests before any UI state (review M3)', () => {
     gw.responders['session.resume'] = () => ({
       session_id: 'live-1', message_count: 0, messages: [], info: {},
       open_requests: [
-        { id: 'srq-a', method: 'approval', params: { session_id: 'live-1', request_id: 'r1', command: 'rm -rf x' } },
+        { id: 'srq-a', method: 'sudo', params: { session_id: 'live-1', command: 'rm -rf x' } },
         { id: 'srq-c', method: 'clarify', params: CLARIFY },
         { id: 'srq-s', method: 'secret', params: { session_id: 'live-1', env_var: 'K', prompt: 'p' } },
         { id: 'srq-u', method: 'sudo', params: { session_id: 'live-1', command: 'apt' } },
       ],
-      pending_approval: { command: 'rm -rf x' }, // duplicates srq-a at 0.21.5 — must be ignored
     });
     await t.orchestrator.start();
     const cards = t.store.getState().requests;
     expect(cards.map((c) => [c.id, c.kind, c.status])).toEqual([
-      ['srq-a', 'approval', 'pending'],
+      ['srq-a', 'secure-entry', 'pending'],
       ['srq-c', 'clarify', 'pending'],
       ['srq-s', 'secure-entry', 'pending'],
       ['srq-u', 'secure-entry', 'pending'],
@@ -93,13 +124,13 @@ describe('server requests before any UI state (review M3)', () => {
 });
 
 describe('review focus: supported methods never get -32601/-32603', () => {
-  it('a throwing UI callback on a new card does not become a -32603 (approval stays answerable)', async () => {
+  it('a throwing UI callback on a new card does not become a -32603 (the request stays answerable)', async () => {
     const { gw, t } = setup({ onNewCard: () => { throw new Error('render bug'); } });
     await t.orchestrator.start();
-    gw.current().serverSend(serverRequest('srq-a', 'approval', { session_id: 'live-1', request_id: 'r', command: 'x' }));
+    gw.current().serverSend(serverRequest('srq-a', 'sudo', { session_id: 'live-1', command: 'x' }));
     expect(gw.current().sent.find((f) => f.id === 'srq-a')).toBeUndefined();
     expect(t.store.getState().requests[0]).toMatchObject({ id: 'srq-a', status: 'pending' });
-    expect(t.registry.respond('srq-a', { choice: 'deny' })).toBe(true);
+    expect(t.registry.respond('srq-a', { value: '' })).toBe(true);
   });
 });
 
@@ -194,11 +225,11 @@ describe('reconnect mid-clarify (review B1)', () => {
 });
 
 describe('turn ended during a drop (review I2)', () => {
-  it('0.21.5 clarify + approval open → drop → resume running:false, no open_requests → cards closed as session_closed', async () => {
+  it('clarify + sudo open → drop → resume running:false, no open_requests → cards closed as session_closed', async () => {
     const { gw, t } = setup();
     await t.orchestrator.start();
     gw.current().serverSend(serverRequest('srq-c', 'clarify', CLARIFY));
-    gw.current().serverSend(serverRequest('srq-a', 'approval', { session_id: 'live-1', request_id: 'r1', command: 'rm -rf x' }));
+    gw.current().serverSend(serverRequest('srq-a', 'sudo', { session_id: 'live-1', command: 'rm -rf x' }));
     expect(t.store.getState().requests.map((c) => c.status)).toEqual(['pending', 'pending']);
     gw.responders['session.resume'] = () => ({
       session_id: 'live-1', message_count: 0, messages: [], info: {}, running: false, status: 'idle',
@@ -217,7 +248,7 @@ describe('turn ended during a drop (review I2)', () => {
     const { gw, t } = setup();
     await t.orchestrator.start();
     gw.current().serverSend(serverRequest('srq-c', 'clarify', CLARIFY));
-    gw.current().serverSend(serverRequest('srq-a', 'approval', { session_id: 'live-1', request_id: 'r1', command: 'rm -rf x' }));
+    gw.current().serverSend(serverRequest('srq-a', 'sudo', { session_id: 'live-1', command: 'rm -rf x' }));
     gw.responders['session.resume'] = () => ({
       session_id: 'live-1', message_count: 0, messages: [], info: {}, running: false,
       open_requests: [{ id: 'srq-c', method: 'clarify', params: CLARIFY }],
@@ -270,10 +301,10 @@ describe('events', () => {
   it('request.cancel closes the card and drops the live request', async () => {
     const { gw, t } = setup();
     await t.orchestrator.start();
-    gw.current().serverSend(serverRequest('srq-a', 'approval', { session_id: 'live-1', request_id: 'r', command: 'x' }));
-    gw.current().serverSend(event('request.cancel', { id: 'srq-a', method: 'approval', reason: 'interrupted' }, { session_id: 'live-1', seq: 4 }));
+    gw.current().serverSend(serverRequest('srq-a', 'sudo', { session_id: 'live-1', command: 'x' }));
+    gw.current().serverSend(event('request.cancel', { id: 'srq-a', method: 'sudo', reason: 'interrupted' }, { session_id: 'live-1', seq: 4 }));
     expect(t.store.getState().requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'interrupted' });
-    expect(t.registry.respond('srq-a', { choice: 'once' })).toBe(false);
+    expect(t.registry.respond('srq-a', { value: '' })).toBe(false);
   });
 
   it('message.start with no local send drives streaming; error while waiting ends the turn', async () => {
@@ -289,45 +320,90 @@ describe('events', () => {
     expect(applied.map((e) => e.type)).toEqual(['gateway.ready', 'message.start', 'message.complete', 'error']);
   });
 
-  it('0.20.4: approval.request event → legacy card; approval.respond is typed and callable', async () => {
-    const { gw, t } = setup();
-    gw.ready = {}; // 0.20.4 ready: no heartbeat, no replay_epoch
-    gw.responders['client.capabilities'] = () => rpcErr(-32601, 'unknown method');
-    gw.responders['approval.respond'] = () => ({ resolved: 1 });
+  it('approval.request → prompt card; approval.settled closes it', async () => {
+    const { gw, t, applied } = setup();
     await t.orchestrator.start();
-    gw.current().serverSend(event('approval.request', { command: 'rm -rf build', description: 'recursive delete' }, { session_id: 'live-1' }));
-    expect(t.store.getState().requests).toEqual([
-      expect.objectContaining({ id: 'legacy:1', kind: 'approval', legacy: true, status: 'pending' }),
-    ]);
-    await expect(t.client.call('approval.respond', { session_id: 'live-1', choice: 'once' })).resolves.toEqual({ resolved: 1 });
+    gw.current().serverSend(event('approval.request', APPROVAL, { session_id: 'live-1', seq: 1 }));
+    expect(t.store.getState().requests).toEqual([expect.objectContaining({ id: 'prompt:p1', kind: 'approval', status: 'pending' })]);
+    gw.current().serverSend(event('approval.settled', { prompt_id: 'p1', execution_generation: 1 }, { session_id: 'live-1', seq: 2 }));
+    expect(t.store.getState().requests[0]).toMatchObject({ status: 'cancelled', cancelReason: 'settled' });
+    expect(applied.map((e) => e.type)).toEqual(['gateway.ready']);
+  });
+
+  it('a prompt pending across a reconnect comes back from resume.prompts[], and goes once it is not listed', async () => {
+    const { gw, t } = setup();
+    let prompts: object[] = [APPROVAL];
+    gw.responders['session.resume'] = () => ({ session_id: 'live-1', message_count: 0, messages: [], info: {}, running: true, prompts });
+    gw.responders['session.events.since'] = () => ({ events: [], latest_seq: 0, truncated: false, count: 0, epoch: 'e1' });
+    await t.orchestrator.start();
+    expect(t.store.getState().requests.map((r) => [r.id, r.status])).toEqual([['prompt:p1', 'pending']]);
+    prompts = [];
+    gw.current().drop();
+    await settle();
+    expect(t.store.getState().requests.map((r) => [r.id, r.status, r.cancelReason])).toEqual([['prompt:p1', 'cancelled', 'settled']]);
   });
 });
 
-describe('stale live session id (4001)', () => {
+describe('stale live session id (not subscribed)', () => {
   it('resumeStored() + withStaleSessionRetry retries once with the fresh live id', async () => {
     const { gw, t, getLive } = setup();
     await t.orchestrator.start();
     let calls = 0;
-    gw.responders['session.interrupt'] = (p) => (++calls === 1 ? rpcErr(4001, 'session not found') : { status: 'interrupted', seen: p.session_id });
+    gw.responders['session.interrupt'] = (p) => (++calls === 1 ? refusal('permission_denied', { field: 'subscription' }) : { status: 'interrupted', seen: p.session_id });
     gw.responders['session.resume'] = () => ({ session_id: 'live-2', message_count: 0, messages: [], info: {} });
     const out = await withStaleSessionRetry(
       'live-1',
-      (sid) => t.client.call('session.interrupt', { session_id: sid }),
+      (sid) => t.client.call('session.interrupt', { session_id: sid, execution_generation: 1 }),
       () => t.resumeStored(),
     );
     expect(out).toMatchObject({ seen: 'live-2' });
     expect(getLive()).toBe('live-2');
   });
 
-  it('a second 4001 is surfaced, not retried forever', async () => {
+  it('a second refusal is surfaced, not retried forever', async () => {
     const { gw, t } = setup();
     await t.orchestrator.start();
     const resumes = () => gw.sockets.flatMap((s) => s.sentFor('session.resume')).length;
     const before = resumes();
-    gw.responders['session.interrupt'] = () => rpcErr(4001, 'session not found');
+    gw.responders['session.interrupt'] = () => refusal('not_found');
     await expect(
-      withStaleSessionRetry('live-1', (sid) => t.client.call('session.interrupt', { session_id: sid }), () => t.resumeStored()),
+      withStaleSessionRetry('live-1', (sid) => t.client.call('session.interrupt', { session_id: sid, execution_generation: 1 }), () => t.resumeStored()),
     ).rejects.toEqual(expect.objectContaining({ code: 4001 }));
     expect(resumes() - before).toBe(1); // exactly one resume-and-retry, then the error surfaces
+  });
+});
+
+describe('submitter', () => {
+  it('a resume that lists the unconfirmed send makes the next one a new message', async () => {
+    const { gw, t } = setup();
+    await t.orchestrator.start();
+    gw.responders['prompt.submit'] = () => HOLD;
+    const first = t.submitter.send('live-1', 'continue');
+    await settle();
+    const id = gw.current().sentFor('prompt.submit')[0].params!.submission_id;
+    gw.responders['session.resume'] = () => ({
+      session_id: 'live-1', message_count: 0, messages: [], info: {}, running: true, pending: [{ input_id: id }],
+    });
+    gw.current().drop();
+    await expect(first).rejects.toThrow();
+    await settle(10);
+    gw.responders['prompt.submit'] = () => ({ status: 'queued', admission_id: 'a2' });
+    await t.submitter.send('live-1', 'continue');
+    expect(gw.current().sentFor('prompt.submit')[0].params!.submission_id).not.toBe(id);
+  });
+
+  it('attaches the photo again after a reconnect', async () => {
+    const { gw, t } = setup();
+    await t.orchestrator.start();
+    const attach = jest.fn(async () => {});
+    gw.responders['prompt.submit'] = () => HOLD;
+    const first = t.submitter.send('live-1', 'look', { key: 'AAAA', attach });
+    await settle();
+    gw.current().drop();
+    await expect(first).rejects.toThrow();
+    await settle(10);
+    gw.responders['prompt.submit'] = () => ({ status: 'queued', admission_id: 'a2' });
+    await t.submitter.send('live-1', 'look', { key: 'AAAA', attach });
+    expect(attach).toHaveBeenCalledTimes(2);
   });
 });

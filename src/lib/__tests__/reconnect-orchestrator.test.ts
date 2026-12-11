@@ -1,3 +1,4 @@
+import { RpcError } from '../../api/gatewayClient';
 import { createReconnectOrchestrator, seedFromResume, type OrchestratorDeps, type ReconnectPhase } from '../reconnect-orchestrator';
 import { closeStreaming, createCardPinner, createItemsMirror, withCardAnchors, type CardAnchors } from '../transcript-rows';
 import { mergeRequestRows, type RequestCardState, type TurnAction } from '../turn-controller';
@@ -79,7 +80,7 @@ describe('sequence order', () => {
     h.results['session.resume'] = [resume({ running: false })];
     await h.orch.reconnect('close');
     expect(h.log).toEqual([
-      'dispatch:socket.lost', 'invalidate', 'mint', 'connect:ws://gw/t1', 'call:session.resume', 'live:live-1',
+      'invalidate', 'mint', 'connect:ws://gw/t1', 'call:session.resume', 'live:live-1',
       'dispatch:resume.seeded', 'history:stored-1',
     ]);
     expect(h.actions).toContainEqual({ type: 'resume.seeded', running: false });
@@ -247,12 +248,12 @@ describe('sequence order', () => {
 
     it('a backend restart (epoch change) on the probe: history replace, watermarks reset, no replay', async () => {
       const h = longTurn();
-      h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'e1' } } as any);
+      h.orch.noteEpoch('live-1', 'e1');
       h.results['session.events.since'] = [since([], { truncated: true, epoch: 'e2' })];
       await h.orch.reconnect('close');
       expect(h.client.call).toHaveBeenCalledTimes(2);
       expect(h.log).toContain('history:stored-1');
-      expect(h.applied.filter((e) => e.type !== 'gateway.ready')).toEqual([]);
+      expect(h.applied).toEqual([]);
       // the reset is real: the next running reconnect has no anchor, so it does not replay at all
       h.results['session.resume'] = [resume({ running: true })];
       await h.orch.reconnect('close');
@@ -405,18 +406,11 @@ describe('sequence order', () => {
     expect(h.client.call).toHaveBeenCalledTimes(2); // no second events.since after a -32601
   });
 
-  it('seeds from inflight.streaming alone (0.20.4 shape)', async () => {
-    const h = harness();
-    h.results['session.resume'] = [resume({ inflight: { streaming: true } })];
-    await h.orch.reconnect('close');
-    expect(h.actions).toContainEqual({ type: 'resume.seeded', running: true });
-  });
-
   it('a fresh chat (no stored id) only connects', async () => {
     const h = harness();
     h.setStored(null);
     await h.orch.reconnect('close');
-    expect(h.log).toEqual(['dispatch:socket.lost', 'invalidate', 'mint', 'connect:ws://gw/t1']);
+    expect(h.log).toEqual(['invalidate', 'mint', 'connect:ws://gw/t1']);
   });
 });
 
@@ -468,7 +462,6 @@ describe('single-flight', () => {
     for (const j of joined) expect(j).toBe(s);
     expect(h.deps.mintUrl).toHaveBeenCalledTimes(1);
     expect(h.client.connect).toHaveBeenCalledTimes(1);
-    expect(h.actions).not.toContainEqual({ type: 'socket.lost' });
   });
 
   it('a trigger after the run finished starts a new run', async () => {
@@ -614,15 +607,74 @@ describe('socket death after resume (fix round 1)', () => {
   });
 });
 
-describe('epoch (backend restart)', () => {
-  it('a changed gateway.ready replay_epoch clears watermarks, so replay is skipped', async () => {
+describe('replay epoch (per session)', () => {
+  const frame = (session_id: string, seq: number, replay_epoch: string) => ({ type: 'message.delta', session_id, seq, replay_epoch, payload: {} }) as any;
+  const sinceCalls = (h: ReturnType<typeof harness>) => h.client.call.mock.calls.filter((c) => c[0] === 'session.events.since').map((c) => c[1]);
+
+  it("sends the session's epoch, learned from an event frame", async () => {
     const h = harness();
-    h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'e1' } } as any);
-    h.orch.noteSeq('live-1', 97);
-    h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'e2' } } as any);
-    h.results['session.resume'] = [resume({ running: true })];
+    h.orch.onLiveEvent(frame('live-1', 4, 'e1'));
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e1' })];
+    h.results['session.events.since'] = [since([]), since([])];
     await h.orch.reconnect('close');
-    expect(h.client.call).not.toHaveBeenCalledWith('session.events.since', expect.anything());
+    expect(sinceCalls(h)[0]).toEqual({ session_id: 'live-1', last_seen: 4, replay_epoch: 'e1' });
+  });
+
+  it('a resume with another epoch (gateway restart) drops that session\'s watermark: history only', async () => {
+    const h = harness();
+    h.orch.noteEpoch('live-1', 'e1');
+    h.orch.noteSeq('live-1', 97);
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e2' })];
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)).toEqual([]);
+    expect(h.log).toContain('history:stored-1');
+  });
+
+  it('an epoch change touches only its own session', async () => {
+    const h = harness();
+    h.orch.onLiveEvent(frame('live-1', 4, 'e1'));
+    h.orch.onLiveEvent(frame('other', 9, 'o1'));
+    h.orch.onLiveEvent(frame('other', 1, 'o2'));
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e1' })];
+    h.results['session.events.since'] = [since([]), since([])];
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)[0]).toMatchObject({ session_id: 'live-1', last_seen: 4 });
+  });
+
+  it('gateway.ready says nothing about any session', async () => {
+    const h = harness();
+    h.orch.noteEpoch('live-1', 'e1');
+    h.orch.noteSeq('live-1', 97);
+    h.orch.onLiveEvent({ type: 'gateway.ready', payload: { replay_epoch: 'process-epoch' } } as any);
+    h.results['session.resume'] = [resume({ running: true, replay_epoch: 'e1' })];
+    h.results['session.events.since'] = [since([]), since([])];
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)[0]).toMatchObject({ last_seen: 97, replay_epoch: 'e1' });
+  });
+
+  it('snapshot_required with no usable gap forgets the watermark, so the next reconnect does not ask again', async () => {
+    const h = harness();
+    h.orch.noteSeq('live-1', 5);
+    h.results['session.resume'] = [resume({ running: true }), resume({ running: true })];
+    h.results['session.events.since'] = [since([], { truncated: true, snapshot_required: true })];
+    await h.orch.reconnect('close');
+    await h.orch.reconnect('close');
+    expect(sinceCalls(h)).toHaveLength(1);
+    expect(h.applied).toEqual([]);
+  });
+});
+
+describe('a chat the gateway no longer has', () => {
+  it('stops retrying at once and says it is gone', async () => {
+    const phases: ReconnectPhase[] = [];
+    const h = harness({ onPhase: (p) => phases.push(p) });
+    h.results['session.resume'] = [new RpcError('This chat no longer exists.', 4001, { reason: 'not_found' })];
+    await h.orch.reconnect('close');
+    expect(h.client.connect).toHaveBeenCalledTimes(1);
+    expect(phases).toEqual([
+      { kind: 'attempt', attempt: 1, max: expect.any(Number) },
+      { kind: 'failed', gone: true },
+    ]);
   });
 });
 
@@ -666,6 +718,21 @@ describe('seedFromResume', () => {
     expect(dispatched).toEqual([{ type: 'resume.seeded', running: false, openRequestIds: ['srq-a'] }]);
   });
 
+  it("hands the resume's prompts[] on before seeding, and keeps their cards open", () => {
+    const log: unknown[] = [];
+    const prompts = [{ kind: 'approval', prompt_id: 'p1', execution_generation: 1, choices: ['once', 'deny'] }];
+    const res = resume({ running: true, prompts, open_requests: [{ id: 'srq-a', method: 'clarify', params: {} }] });
+    seedFromResume(res as any, { onLiveSessionId: () => {}, onPrompts: (p) => log.push(p), dispatch: (a) => log.push(a) });
+    expect(log).toEqual([prompts, { type: 'resume.seeded', running: true, openRequestIds: ['srq-a', 'prompt:p1'] }]);
+  });
+
+  it('passes last_sequence with the prompts, even when none is open', () => {
+    const got: unknown[] = [];
+    const res = resume({ running: true, prompts: [], last_sequence: 50 });
+    seedFromResume(res as any, { onLiveSessionId: () => {}, onPrompts: (p, seq) => got.push([p, seq]), dispatch: () => {} });
+    expect(got).toEqual([[[], 50]]);
+  });
+
   it('returns false and works without onResumed (optional)', () => {
     const dispatched: TurnAction[] = [];
     const running = seedFromResume(resume({ running: false }) as any, {
@@ -688,7 +755,7 @@ describe('D1: request cards across a reconnect (card pinner wiring)', () => {
   const said = (key: string): Row => ({ key, role: 'assistant', text: key, complete: true });
   const clarifyRow = (key: string, running: boolean): Row => ({ key, role: 'tool', text: 'clarify', tool: { id: key, name: 'clarify', running } });
   const card = (status: RequestCardState['status'] = 'pending'): RequestCardState => ({
-    id: 'card', kind: 'clarify', method: 'clarify.request', params: {}, status, legacy: false, receivedAt: 0, anchorKey: 'i1',
+    id: 'card', kind: 'clarify', method: 'clarify.request', params: {}, status, receivedAt: 0, anchorKey: 'i1',
   });
 
   /** The chat screen's side: transcript mirror, turn-store cards, overrides, and the pinner forwarding. */

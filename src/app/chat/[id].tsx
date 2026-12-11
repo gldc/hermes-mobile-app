@@ -8,9 +8,9 @@ import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, Share, Text
 import Animated, { FadeIn, useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { createChatTransport, type ChatTransport } from '@/api/chat-transport';
-import { RpcError, makeNativeSocket, type GatewayClient } from '@/api/gatewayClient';
+import { RpcError, makeNativeSocket, type GatewayClient, type GatewayRpcMethods } from '@/api/gatewayClient';
 import { getModelInfo } from '@/api/models';
-import { clearStartedDraft, setStartedDraft } from '@/draft-chat-store';
+import { closeDraftScreen, openDraftScreen, setStartedDraft } from '@/draft-chat-store';
 import { clearSessionMcpTarget, createSessionMcpTarget, publishSessionMcpTarget } from '@/session-mcp-store';
 import { setSessionModelTarget } from '@/session-model-store';
 import { switchSessionModel, type SwitchOutcome } from '@/api/sessionModel';
@@ -25,7 +25,7 @@ import {
 } from '@/lib/model-pill';
 import { withProfile } from '@/api/profiles';
 import { listSkills } from '@/api/skills';
-import type { GatewayEvent, GatewayEventMap, RpcMethods } from '@/vendor/hermes-gateway';
+import type { GatewayEvent, GatewayEventMap } from '@/vendor/hermes-gateway';
 import { setAttachHandler } from '@/attach-bus';
 import { ApprovalCard } from '@/components/approval-card';
 import { ClarifyCard, type ClarifyResponder } from '@/components/clarify-card';
@@ -50,9 +50,10 @@ import type { ReconnectOrchestrator, ReconnectPhase } from '@/lib/reconnect-orch
 import { createRequestResponder, type RequestResponder } from '@/lib/request-answers';
 import type { RequestRegistry } from '@/lib/request-registry';
 import { shouldWarn } from '@/lib/request-router';
+import { newSessionParams } from '@/lib/session-state';
 import { provenanceForCard, type SkillsLookup } from '@/lib/secure-entry';
-import { emptyBatch, finalizeBatch, reduceSubagentEvent } from '@/lib/subagent-progress';
-import { parseTodoList } from '@/lib/todo';
+import { sealSubagentCards, withSubagentEvent, withTodo } from '@/lib/live-cards';
+import { parseTodoList, type TodoItem } from '@/lib/todo';
 import { deniedSummary, toolOutcome } from '@/lib/tool-outcome';
 import { shouldReconnect } from '@/lib/reconnect';
 import {
@@ -68,9 +69,9 @@ import {
 import { completionEffects, createTurnCommands, restoreSteerText, type TurnCommands } from '@/lib/turn-commands';
 import {
   completeStatus,
+  turnErrorText,
   composerMode,
   initialTurnModel,
-  isApprovalActionable,
   mergeRequestRows,
   type RequestCardState,
   type TranscriptRow,
@@ -176,17 +177,16 @@ export default function ChatScreen() {
   const orchestratorRef = useRef<ReconnectOrchestrator | null>(null);
   const liveIdRef = useRef<string | null>(null); // gateway (live) session handle
   const storedIdRef = useRef<string | null>(null); // persistent id, survives reconnects
-  const startedDraftRef = useRef<string | null>(null); // session a /chat/new minted (draft-chat-store)
   const cancelledRef = useRef(false);
   // Profile target captured at mount — keeps create/resume/history consistent
   // for this chat even if the user switches profiles elsewhere mid-session.
   const profileRef = useRef<string | null>(getProfileState().selected);
   const keyCounter = useRef(0);
-  const activeSubagentKeyRef = useRef<string | null>(null);
-  const todoKeyRef = useRef<string | null>(null);
+  const todoRef = useRef<TodoItem[] | null>(null);
   // Latest render's handlers, read by the transport's long-lived callbacks.
   const handlersRef = useRef<{
     applyEvent: (e: GatewayEvent) => void;
+    applyTodo: (state: { todos?: unknown } | null | undefined) => void;
     loadHistory: (storedId: string) => Promise<void>;
     onPhase: (p: ReconnectPhase) => void;
     onNewCard: (card: RequestCardState, replayed: boolean) => void;
@@ -202,10 +202,10 @@ export default function ChatScreen() {
 
   /** Typed call on this screen's single client. A's `gw()` is null before mount/after unmount;
    *  this rejects (never throws synchronously) so command/answer code can treat it as a failure. */
-  function callGw<M extends keyof RpcMethods>(
+  function callGw<M extends keyof GatewayRpcMethods>(
     method: M,
-    params: RpcMethods[M]['params'],
-  ): Promise<RpcMethods[M]['result']> {
+    params: GatewayRpcMethods[M]['params'],
+  ): Promise<GatewayRpcMethods[M]['result']> {
     const client = gw();
     return client ? client.call(method, params) : Promise.reject(new RpcError('Not connected.', -1));
   }
@@ -216,19 +216,32 @@ export default function ChatScreen() {
   function commands(): TurnCommands {
     commandsRef.current ??= createTurnCommands({
       call: callGw,
+      // The transport's submitter: the composer sends through the same one.
+      submitter: {
+        send: (sid, text) =>
+          transportRef.current?.submitter.send(sid, text) ?? Promise.reject(new RpcError('Not connected.', -1)),
+        queuedAdmission: () => transportRef.current?.submitter.queuedAdmission() ?? Promise.resolve(null),
+      },
       dispatch: (a) => dispatchTurn(a),
       liveSessionId: () => liveIdRef.current,
+      generation: (sid) => transportRef.current?.session.get(sid)?.executionGeneration,
       turnState: () => readTurn().turn,
       // A's transport: session.resume on the stored id, updates liveIdRef + seeds the store.
       resumeStored: () =>
         transportRef.current?.resumeStored() ?? Promise.reject(new RpcError('Not connected.', -1)),
       reconnect: (trigger) => orchestratorRef.current?.reconnect(trigger) ?? Promise.resolve(),
+      reloadHistory,
       setTimer: (fn, ms) => {
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
       },
     });
     return commandsRef.current;
+  }
+  /** The submission already finished on the gateway: show what it stored. */
+  async function reloadHistory(): Promise<void> {
+    const stored = storedIdRef.current;
+    if (stored) await handlersRef.current?.loadHistory(stored);
   }
   // Unmount: cancel a pending 15 s stop fallback so it never reconnects a dead screen.
   useEffect(() => () => commandsRef.current?.dispose(), []);
@@ -242,6 +255,7 @@ export default function ChatScreen() {
       // A's registry is null only before mount / after unmount → "no longer open".
       registry: {
         respond: (id, result) => registryRef.current?.respond(id, result) ?? false,
+        has: (id) => registryRef.current?.has(id) ?? false,
         drop: (id) => registryRef.current?.drop(id),
       },
       call: callGw,
@@ -377,62 +391,30 @@ export default function ChatScreen() {
     });
   }
 
-  /** Reduce a `subagent.*` event into the active batch item (create one if the
-   * last batch finalized / none exists). */
   function handleSubagentEvent(e: GatewayEvent) {
     const ts = Date.now();
     const sub = { type: e.type, payload: e.payload as Record<string, unknown> | undefined };
-    updateItems((prev) => {
-      const k = activeSubagentKeyRef.current;
-      const idx = k ? prev.findIndex((it) => it.key === k) : -1;
-      if (idx >= 0 && prev[idx].subagent && !prev[idx].subagent!.finalized) {
-        const next = [...prev];
-        next[idx] = { ...prev[idx], subagent: reduceSubagentEvent(prev[idx].subagent!, sub, ts) };
-        return next;
-      }
-      const key = nextKey();
-      activeSubagentKeyRef.current = key;
-      return [...prev, { key, role: 'subagent', text: '', subagent: reduceSubagentEvent(emptyBatch(), sub, ts) }];
-    });
+    updateItems((prev) => withSubagentEvent(prev, sub, ts, nextKey));
     if (e.type === 'subagent.complete' && !e.replayed) {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     }
   }
 
-  /** Turn ended / interrupted: stop any still-running subagents and seal the card. */
-  function finalizeSubagents() {
-    const k = activeSubagentKeyRef.current;
-    if (!k) return;
-    activeSubagentKeyRef.current = null;
-    updateItems((prev) => prev.map((it) => (it.key === k && it.subagent ? { ...it, subagent: finalizeBatch(it.subagent) } : it)));
-  }
-
-  /** Update (or create) the single todo card from a `todo` tool.complete.
-   * Returns false when the payload carried no list (e.g. an internal tool_error),
-   * so the caller can surface the failure instead of dropping it silently. */
-  function upsertTodo(payload: any): boolean {
-    const list = parseTodoList(payload);
-    if (list === null) return false;
-    updateItems((prev) => {
-      const k = todoKeyRef.current;
-      const idx = k ? prev.findIndex((it) => it.key === k) : -1;
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { ...prev[idx], todo: list };
-        return next;
-      }
-      const key = nextKey();
-      todoKeyRef.current = key;
-      return [...prev, { key, role: 'todo', text: '', todo: list }];
-    });
-    return true;
+  /** `todo.updated`, or the `todo_state` snapshot a resume carries. */
+  function applyTodo(state: { todos?: unknown } | null | undefined) {
+    const list = parseTodoList(state);
+    if (list === null) return;
+    todoRef.current = list;
+    updateItems((prev) => withTodo(prev, list, nextKey));
   }
 
   async function loadHistory(storedId: string) {
     const history = await withAuthRetry((r) => r.getMessages(storedId, profileRef.current ?? undefined));
     if (cancelledRef.current) return;
     const reloaded = historyToItems(history.messages, nextKey);
-    updateItems(() => reloaded);
+    // The todo list is not a history row: it is re-attached from the latest snapshot.
+    const todo = todoRef.current;
+    updateItems(() => (todo ? withTodo(reloaded, todo, nextKey) : reloaded));
     // The reload re-keyed every row, so a card open now lost its anchor. It is NOT pinned here: the
     // replay that follows appends the running tool row that asked for it, and a pin under the reloaded
     // last row put the card above that row (D1). Recorded instead, it draws at the tail until the
@@ -441,11 +423,7 @@ export default function ChatScreen() {
     // is dead after the re-key, so no override survives: none are passed.
     const requests = readTurn().requests;
     setCardAnchors(cardPinner.onHistoryReplace(requests, {}, reloaded));
-    // historyToItems never emits subagent/todo rows; clear stale live-card keys
-    // so a reconnect/history replace can't update a row that no longer exists.
     // Request cards live in the turn store, NOT in items, so they survive this replace.
-    activeSubagentKeyRef.current = null;
-    todoKeyRef.current = null;
   }
 
   /** The reconnect sequence ended (ready, failed, or start() rejected): pin the cards the pinner
@@ -460,26 +438,22 @@ export default function ChatScreen() {
     if (p.kind === 'attempt') {
       cardPinner.sequenceStarted();
       setReady(false);
-      // A subagent card is NOT sealed here: when the replay ring no longer reaches the turn's
-      // anchor, the reconnect keeps the screen and the gap's subagent.* events continue the same
-      // card (A1). It is sealed below once we know the turn is over or the reconnect gave up.
+      // A subagent card is NOT sealed here: delegation runs in the background, so its events may
+      // continue after the reconnect. It is sealed below only if the reconnect gives up.
       setReconnectNote(`Connection lost — reconnecting (${p.attempt}/${p.max})…`);
     } else if (p.kind === 'ready') {
       pinCardsAfterSequence();
       // A turn that finished while the socket was down never delivers message.complete
       // (resume reports running:false, replay is skipped) — drop the stale thinking flag.
-      if (readTurn().turn === 'idle') {
-        setThinking(false);
-        finalizeSubagents(); // socket drop mid-delegation, turn over: seal the card
-      }
+      if (readTurn().turn === 'idle') setThinking(false);
       setReconnectNote(null);
       setError(null);
       setReady(true);
     } else {
       pinCardsAfterSequence();
-      finalizeSubagents(); // gave up: nothing will update the card again
+      updateItems(sealSubagentCards); // gave up: nothing will update them again
       setReconnectNote(null);
-      setError('Could not reconnect. Check your VPN or Wi-Fi, then reopen this chat.');
+      setError(p.gone ? 'This chat no longer exists.' : 'Could not reconnect. Check your VPN or Wi-Fi, then reopen this chat.');
     }
   }
 
@@ -514,13 +488,12 @@ export default function ChatScreen() {
         const status = completeStatus(p);
         setThinking(false);
         finishAssistant();
-        finalizeSubagents();
         const fx = completionEffects(status, !live);
         if (fx.stoppedMarker) {
           const marker: ChatItem = { key: nextKey(), role: 'status', text: 'Stopped', marker: 'stopped' };
           updateItems((prev) => appendStoppedMarker(prev, marker));
         } else if (status === 'error') {
-          setError(p?.error || 'The turn failed.');
+          setError(turnErrorText(p));
         }
         if (fx.successHaptic) void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         break;
@@ -529,19 +502,22 @@ export default function ChatScreen() {
         const p = e.payload as GatewayEventMap['tool.start'] | undefined;
         setThinking(false);
         finishAssistant();
-        if (p?.name === 'todo') break; // todo renders as TodoCard on complete
+        if (p?.name === 'todo_list') break; // renders as TodoCard, from todo.updated
         startTool(p);
         break;
       }
       case 'tool.complete': {
         const p = e.payload as GatewayEventMap['tool.complete'] | undefined;
-        if (p?.name === 'todo') {
-          if (!upsertTodo(p)) append('status', 'Todo update failed');
+        if (p?.name === 'todo_list') {
+          if ((e.payload as { is_error?: boolean }).is_error) append('status', 'Todo update failed');
           break;
         }
         completeTool(p);
         break;
       }
+      case 'todo.updated':
+        applyTodo(e.payload as { todos?: unknown } | undefined);
+        break;
       case 'status.update': {
         const p = e.payload as GatewayEventMap['status.update'] | undefined;
         if (p?.text) append('status', p.text);
@@ -564,11 +540,10 @@ export default function ChatScreen() {
         break;
       }
       case 'error': {
-        // "Outside a turn" at 0.21.5: ends the turn only while waiting (the store already
+        // "Outside a turn": ends the turn only while waiting (the store already
         // decided); in streaming it is an inline notice and the turn continues (review M6).
         const p = e.payload as GatewayEventMap['error'] | undefined;
         setThinking(false);
-        if (readTurn().turn === 'idle') finalizeSubagents();
         setError(p?.message ?? 'agent error');
         break;
       }
@@ -578,7 +553,7 @@ export default function ChatScreen() {
   // Keep the transport's long-lived callbacks pointed at this render's closures.
   // Declared BEFORE the mount effect so it runs first.
   useEffect(() => {
-    handlersRef.current = { applyEvent, loadHistory, onPhase, onNewCard, pinCardsAfterSequence };
+    handlersRef.current = { applyEvent, applyTodo, loadHistory, onPhase, onNewCard, pinCardsAfterSequence };
   });
 
   useEffect(() => {
@@ -597,13 +572,17 @@ export default function ChatScreen() {
       },
       // Only adopt a built (non-lazy) resume's model — a lazy reattach reports the gateway
       // default, and an info-less resume omits it; neither may clobber the known model.
-      onResumed: (res) => setPill((p) => withResumedModel(p, res.info)),
+      onResumed: (res) => {
+        setPill((p) => withResumedModel(p, res.info));
+        handlersRef.current?.applyTodo(res.todo_state);
+      },
       onPhase: (p) => handlersRef.current?.onPhase(p),
       applyEvent: (e) => handlersRef.current?.applyEvent(e),
       anchorKey: () => itemsMirror.anchorKey(),
       onNewCard: (card, replayed) => handlersRef.current?.onNewCard(card, replayed),
     });
     transportRef.current = t;
+    openDraftScreen(t); // the transport identifies this screen in draft-chat-store
     registryRef.current = t.registry;
     orchestratorRef.current = t.orchestrator;
     setTurn(t.store.getState());
@@ -632,11 +611,12 @@ export default function ChatScreen() {
         started = true;
         cardPinner.sequenceStarted();
         await t.orchestrator.start({ historyLoaded });
-      } catch {
+      } catch (e) {
         if (!cancelledRef.current) {
           // start() never reports `failed`: a card its history load recorded is pinned here (finding 6).
           handlersRef.current?.pinCardsAfterSequence();
-          setError('Could not open a live session. Check your VPN or Wi-Fi.');
+          const gone = e instanceof RpcError && e.reason === 'not_found';
+          setError(gone ? 'This chat no longer exists.' : 'Could not open a live session. Check your VPN or Wi-Fi.');
         }
       }
     })();
@@ -652,7 +632,7 @@ export default function ChatScreen() {
     });
     return () => {
       cancelledRef.current = true;
-      clearStartedDraft(startedDraftRef.current);
+      closeDraftScreen(t);
       sub.remove();
       unsubStore();
       t.dispose(); // orchestrator first, then the socket — no reconnect on unmount
@@ -690,7 +670,7 @@ export default function ChatScreen() {
       sessionId: liveIdRef.current ?? '',
       modelId: currentModelId,
       streaming: busy,
-      switchModel: (provider, model, confirmExpensive) => {
+      switchModel: (provider, model, confirm) => {
         const t = transportRef.current;
         const sid = liveIdRef.current;
         if (!t || !sid) {
@@ -700,8 +680,9 @@ export default function ChatScreen() {
           sessionId: sid,
           provider,
           model,
-          confirmExpensive,
-          resumeSession: () => t.resumeStored(), // 4001 → resume + retry once
+          confirm,
+          session: t.session,
+          resumeSession: () => t.resumeStored(), // not held → resume + retry once
         });
       },
     });
@@ -823,16 +804,15 @@ export default function ChatScreen() {
       // Sessions are minted lazily on the first message so abandoned "new
       // chat" screens never create empty sessions server-side.
       if (!liveIdRef.current) {
-        const created = await t.client.call('session.create', withProfile({}, profileRef.current));
+        const created = await t.client.call('session.create', newSessionParams(profileRef.current));
+        t.session.note(created.session_id, created);
+        t.orchestrator.noteEpoch(created.session_id, created.replay_epoch);
         liveIdRef.current = created.session_id;
         setPill((p) => withResumedModel(p, created.info));
         if (created.stored_session_id) storedIdRef.current = created.stored_session_id;
         // The URL stays /chat/new (the transport is keyed on it), so tell the sidebar this draft
         // has started: New chat must open a fresh one, and its Recents row is this screen.
-        if (id === 'new' && created.stored_session_id) {
-          startedDraftRef.current = created.stored_session_id;
-          setStartedDraft(created.stored_session_id);
-        }
+        if (id === 'new' && created.stored_session_id) setStartedDraft(t, created.stored_session_id);
         // Best-effort: bind this device to the new session so session-stop push
         // hooks can target it. Never block the send flow on the claim.
         const liveId = created.session_id;
@@ -841,10 +821,16 @@ export default function ChatScreen() {
       const sid = liveIdRef.current;
       // prompt.submit has no image params — stage the photo server-side first;
       // the next submit drains the attached-images queue (docs/contracts/attachments.md).
-      if (image) await t.client.call('image.attach_bytes', buildAttachParams(sid, image));
-      // queued:true — never redirects or interrupts a busy session, even if our view of
-      // the turn state is stale (dc1-1 runs busy_input_mode: interrupt; spec §5.1).
-      await t.client.call('prompt.submit', { session_id: sid, text, queued: true });
+      const photo = image && {
+        key: image.base64,
+        attach: (s: string) => t.client.call('image.attach_bytes', buildAttachParams(s, image)),
+      };
+      const { alreadyDone } = await t.submitter.send(sid, text, photo ?? undefined);
+      if (alreadyDone) {
+        dispatchTurn({ type: 'submit.finished' }); // no turn events will follow
+        setThinking(false);
+        await reloadHistory();
+      }
     } catch (e) {
       dispatchTurn({ type: 'event.error', replayed: false }); // waiting → idle
       setThinking(false);
@@ -907,7 +893,6 @@ export default function ChatScreen() {
         return (
           <ApprovalCard
             card={card}
-            actionable={isApprovalActionable(turn.requests, card.id)}
             onRespond={(choice) =>
               void responder().approve(card, choice).then((out) => {
                 if (!out.ok) setError(out.message);

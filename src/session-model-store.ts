@@ -12,8 +12,9 @@ export interface SessionModelTarget {
   modelId: string | null;
   /** True while a turn is in flight — the picker disables switching. */
   streaming: boolean;
-  /** Switch THIS chat's model on its live socket (session-scoped). */
-  switchModel: (provider: string, model: string, confirmExpensive: boolean) => Promise<SwitchOutcome>;
+  /** Switch THIS chat's model on its live socket (session-scoped). `confirm` is the token of
+   * an earlier `confirm` outcome. */
+  switchModel: (provider: string, model: string, confirm?: string) => Promise<SwitchOutcome>;
 }
 
 let target: SessionModelTarget | null = null;

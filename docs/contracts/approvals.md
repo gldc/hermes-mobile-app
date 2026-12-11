@@ -1,118 +1,58 @@
-# Wire contracts: gateway approvals (and clarify)
+# Wire contracts: approvals, clarify, secret and sudo
 
-Verified against a local hermes-agent checkout on 2026-06-11.
-Gateway: `tui_gateway/server.py` (JSON-RPC 2.0 over WS/stdio). Approval engine: `tools/approval.py`.
-Client reference: `apps/desktop/src/components/assistant-ui/tool-approval.tsx`,
-`apps/desktop/src/store/prompts.ts`, `apps/desktop/src/app/session/hooks/use-message-stream.ts`.
+hermes-agent `v1.0.0` (`2e0157dd`). Run against a local throwaway gateway with a stub model on
+2026-12-10, except sudo (read from source only). App modules: `src/lib/request-router.ts`,
+`src/lib/request-answers.ts`, `src/lib/submit.ts`.
 
-## Event envelope (applies to everything below)
+## Refusals
 
-All gateway events arrive as a JSON-RPC **notification** with method `event`:
+Every typed refusal is JSON-RPC error `4001` with the reason in `error.data.reason`
+(`RpcError.reason`). Only `not_found`, and `permission_denied` with `data.field: "subscription"`,
+mean "resume and retry" (`src/api/stale-session.ts`).
 
-```json
-{ "jsonrpc": "2.0", "method": "event",
-  "params": { "type": "<event name>", "session_id": "<sid>", "payload": { ... } } }
-```
+## Submit
 
-Evidence: `_emit`, `tui_gateway/server.py:747-751`.
+`prompt.submit {session_id, text, submission_id, queued: true, clarify_batch: true}`.
+The gateway runs a `submission_id` once: resending it after an unknown outcome is safe.
+`status: "terminal"` means that submission already ran. The app reuses an id only for the same
+session, text and photo, for 60 s, and drops it once `session.resume` shows it in `pending[].input_id`
+or a message's `display_metadata.submission_id`.
 
----
+An attached photo is held per socket. A retry on the same socket must not attach it again; a
+retry on a new socket must, or it is refused with `admission_conflict`.
 
-## `approval.request` event — SUPPORTED
+`prompt.cancel {session_id, admission_id}` retires a queued submission (and interrupts it if it
+started). Its `message.complete` carries `outcome: "cancelled"` and no `status`.
 
-Emitted when a dangerous terminal command or `execute_code` script needs user consent. The agent
-thread is **blocked** in `_await_gateway_decision` until the client answers or a timeout
-(config `approvals.gateway_timeout`, default 300 s) elapses (`tools/approval.py:1172-1270`).
+## Approvals (and clarify from turns without `clarify_batch`)
 
-Emission sites: `tui_gateway/server.py:948-954`, `2087-2089`, `3215` — all
-`register_gateway_notify(key, lambda data: _emit("approval.request", sid, data))`, so the event
-payload is exactly the `approval_data` dict.
-
-Payload (terminal guard: `tools/approval.py:1426-1431`; execute_code guard: `1694-1699` — same shape):
+Session prompts: an event, answered by an RPC, listed again in `session.resume.prompts`.
 
 ```json
-{
-  "command": "rm -rf build/",        // the full command, or synthesized command for execute_code
-  "pattern_key": "recursive delete", // primary matched pattern key
-  "pattern_keys": ["recursive delete", "..."],
-  "description": "Recursive file deletion; ..."   // combined human-readable description
-}
+approval.request {"kind": "approval", "prompt_id": "…", "execution_generation": 1,
+  "command": "…", "description": "…", "choices": ["once", "deny", "session", "always"], "timeout_s": 300}
+approval.respond {"session_id", "execution_generation", "prompt_id", "choice"}
+
+clarify.request  {"kind": "clarify", "prompt_id", "execution_generation", "question", "choices",
+  "multi_select", "timeout_s"}
+clarify.respond  {"session_id", "execution_generation", "prompt_id", "answer"}
 ```
 
-- **No `request_id`.** Approvals are session-keyed: one FIFO queue per session
-  (`tools/approval.py:637`, desktop comment `apps/desktop/src/store/prompts.ts:67-69`).
-- Multiple approvals can be pending per session (parallel subagents); responding resolves the
-  OLDEST first unless `all` is sent (`tools/approval.py:666-692`).
+- `approval.settled` / `clarify.settled` follow when a prompt closes. For a timed-out approval it
+  only arrives when the turn ends, so the app closes the card itself after `timeout_s`.
+- A replayed request with `seq` at or below a resume's `last_sequence` is ignored: that resume's
+  `prompts` already lists whatever is still open. Any open card it does not list is closed.
+- A late answer is refused with `stale_generation`; the card reads "No longer open".
+- The app renders only the `choices` offered. `session` and `always` sit behind "More options",
+  and `always` asks first because it persists to the gateway's `config.yaml`.
 
-## Client response: RPC `approval.respond` — SUPPORTED
+## Clarify from the app's own turns
 
-```json
-{ "jsonrpc": "2.0", "id": 7, "method": "approval.respond",
-  "params": { "session_id": "<sid>", "choice": "once", "all": false } }
-```
+Because the app submits with `clarify_batch: true`, every clarify (also a single question) is a
+server request: `clarify {session_id, questions: [{qid, question, choices?, multi_select}]}`,
+answered `{answers: {qid: answer}}`; `{}` cancels all. `clarify.lock` locks one answer of a batch.
 
-- Handler: `tui_gateway/server.py:6494-6513`.
-- `choice` (string, default `"deny"`): canonical values `"once" | "session" | "always" | "deny"`
-  (`tools/approval.py:634`; desktop type `ApprovalChoice`,
-  `apps/desktop/src/components/assistant-ui/tool-approval.tsx:40-41`).
-  - `once` — allow this single command only.
-  - `session` — allow this pattern for the rest of the session.
-  - `always` — allow + persist pattern to `command_allowlist` in `~/.hermes/config.yaml`
-    (`tools/approval.py:1476-1483`).
-  - `deny` — hard block; timeout (no answer) also blocks.
-- `all` (bool, default false): resolve every pending approval in the session with this choice.
-- Result: `{"resolved": <int count of approvals resolved>}` — `0` means nothing was pending
-  (stale/raced). Desktop treats it as `{ resolved?: boolean }` but the server returns the int from
-  `resolve_gateway_approval` (`tools/approval.py:666-692`).
-- Errors: standard JSON-RPC error object; 5004 on internal failure (`server.py:6513`).
+## Secret and sudo
 
-Desktop reference call (`tool-approval.tsx:82-85`):
-`gateway.request('approval.respond', { choice, session_id })`.
-
-Cleanup semantics: on turn end/interrupt the gateway force-denies pending approvals
-(`server.py:4740-4747`, `resolve_gateway_approval(key, "deny", resolve_all=True)`) — clients should
-drop the approval UI on `message.complete`/interrupt, like `clearAllPrompts` does
-(`apps/desktop/src/store/prompts.ts:101-114`).
-
----
-
-## 0.21.5: precomputed `choices`
-
-The 0.21.5 `approval` server request (and the legacy event, when `smart_denied` or `allow_permanent` is present)
-carries `choices`, computed server-side by `_approval_request_payload` (`tui_gateway/server.py`, v2026.9.24):
-without an explicit list it is `["once"] + (["session"] + (["always"] if allow_permanent is not False)
-if not smart_denied and allow_session is not False) + ["deny"]`. The client renders only the choices present
-(`approvalChoices`): Deny | Approve are always shown, `session`/`always` sit behind "More options", and `always`
-asks for confirmation first because it persists the pattern to the gateway's `config.yaml`.
-
-## `clarify.request` event + `clarify.respond` RPC — SUPPORTED
-
-The clarify tool blocks the agent through the `_block()` request/response bridge
-(`tui_gateway/server.py:1335-1350`), which generates an 8-hex `request_id`, injects it into the
-payload, emits the event, and waits (default timeout 300 s; empty-string answer on timeout/cancel).
-
-Event payload (callback wiring `server.py:2655-2657`; `request_id` injection `server.py:1340`):
-
-```json
-{ "question": "Which environment?", "choices": ["staging", "prod"] | null, "request_id": "a1b2c3d4" }
-```
-
-Client response RPC (handler `server.py:6473-6475` via `_respond` 6461-6470):
-
-```json
-{ "jsonrpc": "2.0", "id": 9, "method": "clarify.respond",
-  "params": { "request_id": "a1b2c3d4", "answer": "staging" } }
-```
-
-- Result: `{"status": "ok"}`; error 4009 `"no pending clarify request"` if the request_id is gone.
-- `answer` is a free-text string (a choice value or typed text).
-- Note: unlike approvals, clarify is request_id-keyed, NOT session-keyed. `session_id` is not
-  required in params (the handler only looks at `request_id` + `answer`).
-- Desktop reference: `apps/desktop/src/components/assistant-ui/clarify-tool.tsx:122-125`;
-  event parsing `apps/desktop/src/app/session/hooks/use-message-stream.ts:842-873`.
-
-## Same `_block` family (for completeness, same request/response pattern)
-
-- `sudo.request` (payload `{request_id}`) → `sudo.respond {request_id, password}` (`server.py:2673`, `6484-6486`).
-- `secret.request` (payload `{prompt, env_var, metadata?, request_id}`) → `secret.respond {request_id, value}` (`server.py:2675-2679`, `6489-6491`).
-- `terminal.read.request` → `terminal.read.respond {request_id, text}` (`server.py:2660-2665`, `6478-6481`).
+Server requests, answered `{value}` (`""` declines), re-delivered in `open_requests`, withdrawn
+with `request.cancel`. Both time out after 120 s.

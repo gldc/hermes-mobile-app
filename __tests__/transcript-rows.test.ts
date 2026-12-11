@@ -16,7 +16,7 @@ import { mergeRequestRows, type RequestCardState } from '../src/lib/turn-control
 
 const item = (key: string): ChatItem => ({ key, role: 'assistant', text: key, complete: true });
 const req = (id: string, anchorKey: string | null): RequestCardState => ({
-  id, kind: 'approval', method: 'approval', params: {}, status: 'pending', legacy: false, receivedAt: 0, anchorKey,
+  id, kind: 'approval', method: 'approval', params: {}, status: 'pending', receivedAt: 0, anchorKey,
 });
 
 // Plan A final review M5 (Preflight F3): React commits state after the JS turn, so an anchor read

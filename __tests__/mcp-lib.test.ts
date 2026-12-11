@@ -1,24 +1,19 @@
 // __tests__/mcp-lib.test.ts
-import { McpAlreadyAddedError, McpPreflightError, type McpCatalogEntry, type McpServer } from '../src/api/mcp';
+import { McpPreflightError, type McpServer } from '../src/api/mcp';
 import type { McpRuntimeRow } from '../src/api/mcpSession';
 import { AuthError, HttpError } from '../src/api/restClient';
 import {
   authLabel,
-  catalogAuthLabel,
   checkAuthorizationUrl,
   collectSecretValues,
   connectorBadges,
   connectorError,
-  filterCatalog,
   gatewaySupportsOauth,
   isCustomServerValid,
-  isPlainEnvField,
   needsReload,
-  remoteCatalogEntries,
   removeConfirmation,
   runtimeRowsByName,
   sameServerAddress,
-  secretFieldsForEntry,
   serverCapabilities,
   serverSubtitle,
   signInLabel,
@@ -45,52 +40,9 @@ function server(over: Partial<McpServer> = {}): McpServer {
   };
 }
 
-function entry(over: Partial<McpCatalogEntry> = {}): McpCatalogEntry {
-  return {
-    name: 'linear',
-    description: 'Issues and projects',
-    connector_slug: 'linear',
-    source: 'https://linear.app/docs/mcp',
-    transport: 'http',
-    auth_type: 'oauth',
-    required_env: [],
-    url: 'https://mcp.linear.app/mcp',
-    needs_install: false,
-    installed: false,
-    enabled: false,
-    ...over,
-  };
-}
-
 function row(over: Partial<McpRuntimeRow> = {}): McpRuntimeRow {
   return { name: 'linear', transport: 'http', tools: 12, connected: true, disabled: false, status: 'connected', source: 'config', plugin: null, ...over };
 }
-
-describe('catalog', () => {
-  it('keeps remote entries that need no install, sorted by name', () => {
-    const out = remoteCatalogEntries([
-      entry({ name: 'zapier' }),
-      entry({ name: 'local', transport: 'stdio' }),
-      entry({ name: 'builder', needs_install: true }),
-      entry({ name: 'airtable' }),
-    ]);
-    expect(out.map((e) => e.name)).toEqual(['airtable', 'zapier']);
-  });
-
-  it('filters by name and description, case-insensitively', () => {
-    const all = [entry({ name: 'linear', description: 'Issues' }), entry({ name: 'figma', description: 'Design FILES' })];
-    expect(filterCatalog(all, 'files').map((e) => e.name)).toEqual(['figma']);
-    expect(filterCatalog(all, ' LIN ').map((e) => e.name)).toEqual(['linear']);
-    expect(filterCatalog(all, '')).toHaveLength(2);
-  });
-
-  it('tolerates entries with missing optional fields (review focus 5)', () => {
-    const bare = { name: 'bare', transport: 'http', needs_install: false } as unknown as McpCatalogEntry;
-    expect(remoteCatalogEntries([bare])).toHaveLength(1);
-    expect(filterCatalog([bare], 'zzz')).toEqual([]);
-    expect(filterCatalog([bare], 'bar')).toHaveLength(1);
-  });
-});
 
 describe('suggestServerName', () => {
   it.each([
@@ -192,14 +144,6 @@ describe('labels', () => {
     expect(serverSubtitle(server({ transport: 'unknown', url: null, command: null }))).toBe('');
   });
 
-  it('isPlainEnvField unmasks only URL, HOST and ID names', () => {
-    expect(isPlainEnvField('N8N_MCP_SERVER_URL')).toBe(true);
-    expect(isPlainEnvField('db_host')).toBe(true);
-    expect(isPlainEnvField('ASANA_CLIENT_ID')).toBe(true);
-    expect(isPlainEnvField('ASANA_CLIENT_SECRET')).toBe(false);
-    expect(isPlainEnvField('GITHUB_PAT')).toBe(false);
-    expect(isPlainEnvField('URL_SIGNING_KEY')).toBe(false);
-  });
 });
 
 describe('statusLine (spec §5.8)', () => {
@@ -235,10 +179,10 @@ describe('connectorError (spec §8)', () => {
   it('AuthError → auth', () => {
     expect(connectorError(new AuthError('x'), 'list')).toEqual({ kind: 'auth' });
   });
-  it('a bare 404 on the list or catalog means an unsupported gateway', () => {
-    const msg = "This gateway doesn't support connectors (needs Hermes 0.21.5 or later).";
+  it('a bare 404 on the list means an unsupported gateway', () => {
+    const msg = "This gateway doesn't support connectors (needs Hermes 1.0.0 or later).";
     expect(connectorError(new HttpError(404, 'Not Found'), 'list')).toEqual({ kind: 'unsupported', message: msg });
-    expect(connectorError(new HttpError(404, 'HTTP 404 on /api/mcp/catalog'), 'catalog')).toEqual({ kind: 'unsupported', message: msg });
+    expect(connectorError(new HttpError(404, 'HTTP 404 on /api/mcp/servers'), 'list')).toEqual({ kind: 'unsupported', message: msg });
   });
   it('a 404 with a reason on the list is shown as the reason', () => {
     expect(connectorError(new HttpError(404, "Profile 'x' not found"), 'list')).toEqual({ kind: 'message', message: "Profile 'x' not found" });
@@ -250,9 +194,6 @@ describe('connectorError (spec §8)', () => {
     for (const action of ['switch', 'remove', 'signin'] as const) {
       expect(connectorError(new HttpError(404, "Server 'x' not found"), action)).toEqual({ kind: 'gone', message: 'This connector no longer exists.' });
     }
-  });
-  it('a 404 on install is the gateway reason', () => {
-    expect(connectorError(new HttpError(404, "No catalog entry 'x'"), 'install')).toEqual({ kind: 'message', message: "No catalog entry 'x'" });
   });
   it('a timeout on a write says to check the list first', () => {
     expect(connectorError(new HttpError(0, 'request timed out after 20s'), 'add')).toEqual({
@@ -408,7 +349,7 @@ describe('needsReload', () => {
 
 describe('connectorError — a slow request that was never sent', () => {
   it('a failed fast request is about reaching the gateway: no "check the list", nothing was sent', () => {
-    expect(connectorError(new McpPreflightError(new HttpError(0, 'request timed out after 20s')), 'install')).toEqual({
+    expect(connectorError(new McpPreflightError(new HttpError(0, 'request timed out after 20s')), 'add')).toEqual({
       kind: 'message',
       message: 'The gateway did not answer in time.',
     });
@@ -418,37 +359,11 @@ describe('connectorError — a slow request that was never sent', () => {
     });
   });
   it('a bare 404 on the fast request means an unsupported gateway', () => {
-    expect(connectorError(new McpPreflightError(new HttpError(404, 'Not Found')), 'install').kind).toBe('unsupported');
-  });
-  it('an entry that is already configured says so', () => {
-    expect(connectorError(new McpAlreadyAddedError('asana'), 'install')).toEqual({
-      kind: 'message',
-      message: 'This connector is already added.',
-    });
+    expect(connectorError(new McpPreflightError(new HttpError(404, 'Not Found')), 'add').kind).toBe('unsupported');
   });
 });
 
 describe('helpers for the add forms', () => {
-  const env = (name: string, prompt = '', required = true) => ({ name, prompt, required });
-
-  it('secretFieldsForEntry: one field per declared variable, masked unless the name is plain', () => {
-    const fields = secretFieldsForEntry(
-      entry({
-        required_env: [env('ASANA_CLIENT_SECRET', 'Asana client secret'), env('N8N_MCP_SERVER_URL', '  ', false), env('GITHUB_PAT')],
-      }),
-    );
-    expect(fields).toEqual([
-      { key: 'ASANA_CLIENT_SECRET', label: 'Asana client secret', masked: true, required: true },
-      { key: 'N8N_MCP_SERVER_URL', label: 'N8N_MCP_SERVER_URL', masked: false, required: false },
-      { key: 'GITHUB_PAT', label: 'GITHUB_PAT', masked: true, required: true },
-    ]);
-  });
-
-  it('secretFieldsForEntry tolerates a missing list', () => {
-    expect(secretFieldsForEntry({ name: 'x' } as unknown as McpCatalogEntry)).toEqual([]);
-    expect(secretFieldsForEntry(entry())).toEqual([]);
-  });
-
   it('collectSecretValues trims, leaves blanks out, and names the first required field left blank', () => {
     const fields = [
       { key: 'A', label: 'First', masked: true, required: true },
@@ -459,13 +374,6 @@ describe('helpers for the add forms', () => {
     expect(collectSecretValues(fields, { A: 'one' }).missing).toEqual(fields[1]);
     expect(collectSecretValues(fields, {}).missing).toEqual(fields[0]);
     expect(collectSecretValues([], { stray: 'x' })).toEqual({ env: {}, missing: null });
-  });
-
-  it('catalogAuthLabel', () => {
-    expect(catalogAuthLabel(entry({ auth_type: 'oauth' }))).toBe('OAuth sign-in');
-    expect(catalogAuthLabel(entry({ auth_type: 'none' }))).toBe('No sign-in needed');
-    expect(catalogAuthLabel(entry({ auth_type: '' }))).toBe('No sign-in needed');
-    expect(catalogAuthLabel(entry({ auth_type: 'api_key' }))).toBe('api_key');
   });
 
   it('signInLabel says "again" only when the last test saw a token', () => {

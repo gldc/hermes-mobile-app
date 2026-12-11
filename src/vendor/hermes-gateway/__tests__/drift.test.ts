@@ -13,15 +13,22 @@ const manifest = JSON.parse(readFileSync(join(dir, 'VENDORED.json'), 'utf8')) as
 const sha = (name: string) => createHash('sha256').update(readFileSync(join(dir, name))).digest('hex');
 
 describe('vendored hermes-gateway drift guard', () => {
-  it('pins v2026.9.24', () => {
-    expect(manifest.tag).toBe('v2026.9.24');
-    expect(manifest.commit).toMatch(/^[0-9a-f]{40}$/);
+  it('pins v1.0.0', () => {
+    expect(manifest.tag).toBe('v1.0.0');
+    expect(manifest.commit).toBe('2e0157dd930767521e3f9ed1a7f61a7b59a0576d');
   });
 
-  it('covers exactly the four sources plus LICENSE', () => {
-    expect(Object.keys(manifest.files).sort()).toEqual(
-      ['LICENSE', 'gateway-contract.generated.ts', 'gateway-events.ts', 'json-rpc-channel.ts', 'json-rpc-gateway.ts'],
-    );
+  it('covers exactly the seven sources plus LICENSE', () => {
+    expect(Object.keys(manifest.files).sort()).toEqual([
+      'LICENSE',
+      'gateway-contract.generated.ts',
+      'gateway-events.ts',
+      'gateway-liveness-policy.ts',
+      'json-rpc-channel.ts',
+      'json-rpc-gateway.ts',
+      'user-device.ts',
+      'websocket-url.ts',
+    ]);
   });
 
   it.each(Object.keys(manifest.files))('%s matches its recorded vendored_sha256', (name) => {

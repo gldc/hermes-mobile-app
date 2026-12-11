@@ -114,7 +114,23 @@ profile_describer, curator`.
 
 ---
 
-## Switch the active model — SUPPORTED
+## Switch one chat's model — `session.mutate` (v1.0.0)
+
+`config.set key=model` is refused. Run against a local v1.0.0 gateway on 2026-12-10, including the
+confirmation round trip. App module: `src/api/sessionModel.ts`.
+
+```json
+session.mutate {"session_id", "request_id", "expected_revision", "expected_generation",
+  "operation": "model", "payload": {"model", "provider", "confirm": "<token, second call only>"}}
+```
+
+- Idle: `{operation: "model", model, provider, revision, execution_generation}`.
+- Turn running: `{status: "deferred", model}`; it applies after the reply.
+- A selection guard (cost, data policy, large context): `{status: "confirmation_required",
+  confirm: "<token>", confirm_message}`. Resend with `payload.confirm` and a new `request_id`.
+- `revision_conflict` carries the current `revision` and `execution_generation`.
+
+## Switch the profile's model — SUPPORTED
 
 `POST /api/model/set`
 

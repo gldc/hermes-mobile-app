@@ -1,20 +1,15 @@
 // src/lib/request-answers.ts
 //
-// Answering server→client requests (spec §6). Pure with injected I/O. Cards answer optimistically:
-// 0.21.5 sends no ack for a response frame (review M10). Secret values pass straight through to
-// `registry.respond` and are NEVER put into a dispatched action.
-import type { GatewayClient } from '@/api/gatewayClient';
-import { resolvedCount } from '@/lib/approval';
+// Answering cards (spec §6). Pure with injected I/O. Session prompts (approval, shared clarify)
+// answer by RPC. Server requests answer with a response frame, optimistically: no ack follows one
+// (review M10). Secret values pass straight through to `registry.respond` and are NEVER put into a
+// dispatched action.
+import { RpcError, type GatewayClient } from '@/api/gatewayClient';
+import { clarifyView } from '@/lib/clarify';
 import type { RequestRegistry } from '@/lib/request-registry';
-import type { RequestCardState, TurnAction } from '@/lib/turn-controller';
-import type { ApprovalResult, ClarifyResult, ValueResult } from '@/vendor/hermes-gateway';
+import { isPromptCard, type RequestCardState, type TurnAction } from '@/lib/turn-controller';
+import type { ApprovalResult, ClarifyResult, PromptResponseResult, ValueResult } from '@/vendor/hermes-gateway';
 
-export function approvalResult(choice: ApprovalResult['choice']): ApprovalResult {
-  return { choice };
-}
-export function clarifySingleResult(answer: string): ClarifyResult {
-  return { answer };
-}
 export function clarifySkipAllResult(): ClarifyResult {
   return {};
 }
@@ -31,7 +26,7 @@ export interface ResponderDeps {
   /** `drop` is used only when `clarify.lock` resolves the whole batch: that path never goes
    * through `respond` (no response frame is sent), so nothing else removes the registry entry
    * (Preflight F11 — symmetry with the router's `request.cancel` handling). */
-  registry: Pick<RequestRegistry, 'respond' | 'drop'>;
+  registry: Pick<RequestRegistry, 'respond' | 'drop' | 'has'>;
   call: GatewayClient['call'];
   dispatch: (a: TurnAction) => void;
   liveSessionId: () => string | null;
@@ -42,10 +37,11 @@ export interface ResponderDeps {
 
 export interface RequestResponder {
   approve(card: RequestCardState, choice: ApprovalResult['choice']): Promise<AnswerOutcome>;
-  clarifySingle(card: RequestCardState, answer: ClarifyAnswer): AnswerOutcome;
+  /** The card's one question: a shared clarify, or a one-question batch. '' skips. */
+  clarifySingle(card: RequestCardState, answer: ClarifyAnswer): Promise<AnswerOutcome>;
   clarifyLock(card: RequestCardState, qid: string, answer: ClarifyAnswer): Promise<LockOutcome>;
   clarifySubmitAll(card: RequestCardState, answers: { qid: string; answer: ClarifyAnswer }[]): Promise<LockOutcome>;
-  clarifySkipAll(card: RequestCardState): AnswerOutcome;
+  clarifySkipAll(card: RequestCardState): Promise<AnswerOutcome>;
   value(card: RequestCardState, value: string): AnswerOutcome;
 }
 
@@ -59,11 +55,49 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
   /** Still answerable per the store: a card gone from it, answering, or settled is not (m1). */
   const isPending = (card: RequestCardState) => deps.current(card.id)?.status === 'pending';
 
-  /** Response frame via the latest delivery of this id; an unknown id means it's gone. */
-  function respond(card: RequestCardState, result: Record<string, unknown>): boolean {
-    if (deps.registry.respond(card.id, result)) return true;
+  /** Response frame via the latest delivery of this id. Still held = nothing was sent (no socket):
+   *  the card stays open. An unknown id means the request is gone. */
+  function respond(card: RequestCardState, result: Record<string, unknown>): AnswerOutcome {
+    if (deps.registry.respond(card.id, result)) return { ok: true };
+    if (deps.registry.has(card.id)) return { ok: false, message: 'Not connected.' };
     deps.dispatch({ type: 'request.cancelled', id: card.id, reason: 'session_closed' });
-    return false;
+    return GONE;
+  }
+
+  /** Answers a session prompt, with the generation the CARD was raised in. */
+  async function answerPrompt(
+    card: RequestCardState,
+    send: (target: { session_id: string; execution_generation: number; prompt_id: string }) => Promise<PromptResponseResult>,
+    outcome: { skipped?: boolean; resolution: string },
+  ): Promise<AnswerOutcome> {
+    const session_id = deps.liveSessionId();
+    if (!session_id) return { ok: false, message: 'Not connected.' };
+    // The router only builds a prompt card from a payload that has both.
+    const { prompt_id, execution_generation } = card.params as { prompt_id: string; execution_generation: number };
+    const settled = () => deps.dispatch({ type: 'request.cancelled', id: card.id, reason: 'settled' });
+    deps.dispatch({ type: 'request.answering', id: card.id });
+    try {
+      const res = await send({ session_id, execution_generation, prompt_id });
+      if (res.status === 'resolved') deps.dispatch({ type: 'request.answered', id: card.id, ...outcome });
+      else settled();
+      return { ok: true };
+    } catch (e) {
+      if (e instanceof RpcError && e.reason === 'stale_generation') {
+        settled(); // its turn is over
+        return { ok: true };
+      }
+      deps.dispatch({ type: 'request.failed', id: card.id });
+      return { ok: false, message: e instanceof Error && e.message ? e.message : 'Could not send your answer.' };
+    }
+  }
+
+  function answerClarify(card: RequestCardState, answer: ClarifyAnswer): Promise<AnswerOutcome> {
+    // Multi-select travels as a JSON array string.
+    const wire = Array.isArray(answer) ? JSON.stringify(answer) : answer;
+    return answerPrompt(card, (target) => deps.call('clarify.respond', { ...target, answer: wire }), {
+      skipped: wire === '',
+      resolution: summary(answer),
+    });
   }
 
   async function lock(card: RequestCardState, qid: string, answer: ClarifyAnswer): Promise<LockOutcome> {
@@ -91,30 +125,17 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
   return {
     async approve(card, choice) {
       if (!isPending(card)) return { ok: true };
-      if (!card.legacy) {
-        if (!respond(card, { ...approvalResult(choice) })) return GONE;
-        deps.dispatch({ type: 'request.answered', id: card.id, resolution: choice });
-        return { ok: true };
-      }
-      const sid = deps.liveSessionId();
-      if (!sid) return { ok: false, message: 'Not connected.' };
-      deps.dispatch({ type: 'request.answering', id: card.id });
-      try {
-        const res = await deps.call('approval.respond', { session_id: sid, choice });
-        if (resolvedCount(res) > 0) deps.dispatch({ type: 'request.answered', id: card.id, resolution: choice });
-        else deps.dispatch({ type: 'request.cancelled', id: card.id, reason: 'resolved' });
-        return { ok: true };
-      } catch (e) {
-        deps.dispatch({ type: 'request.failed', id: card.id });
-        return { ok: false, message: e instanceof Error && e.message ? e.message : 'Approval failed.' };
-      }
+      return answerPrompt(card, (target) => deps.call('approval.respond', { ...target, choice }), { resolution: choice });
     },
 
-    clarifySingle(card, answer) {
+    async clarifySingle(card, answer) {
       if (!isPending(card)) return { ok: true };
-      // ClarifyResult.answer is a string; the gateway parses a JSON array for multi-select.
+      if (isPromptCard(card.id)) return answerClarify(card, answer);
+      const qid = clarifyView(card.params)?.questions[0]?.qid;
+      if (qid === undefined) return GONE;
       const wire = Array.isArray(answer) ? JSON.stringify(answer) : answer;
-      if (!respond(card, { ...clarifySingleResult(wire) })) return GONE;
+      const sent = respond(card, { answers: { [qid]: wire } } satisfies ClarifyResult);
+      if (!sent.ok) return sent;
       deps.dispatch({ type: 'request.answered', id: card.id, skipped: wire === '', resolution: summary(answer) });
       return { ok: true };
     },
@@ -140,16 +161,19 @@ export function createRequestResponder(deps: ResponderDeps): RequestResponder {
       return 'ok';
     },
 
-    clarifySkipAll(card) {
+    async clarifySkipAll(card) {
       if (!isPending(card)) return { ok: true };
-      if (!respond(card, { ...clarifySkipAllResult() })) return GONE;
+      if (isPromptCard(card.id)) return answerClarify(card, '');
+      const sent = respond(card, { ...clarifySkipAllResult() });
+      if (!sent.ok) return sent;
       deps.dispatch({ type: 'request.answered', id: card.id, skipped: true });
       return { ok: true };
     },
 
     value(card, value) {
       if (!isPending(card)) return { ok: true };
-      if (!respond(card, { ...valueResult(value) })) return GONE;
+      const sent = respond(card, { ...valueResult(value) });
+      if (!sent.ok) return sent;
       deps.dispatch({ type: 'request.answered', id: card.id, skipped: value === '' });
       return { ok: true };
     },

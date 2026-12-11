@@ -1,9 +1,9 @@
 // src/lib/clarify.ts — view model for the clarify card (spec §6.2).
 import type { ClarifyAnswer } from '@/lib/request-answers';
-import type { ClarifyRequestParams } from '@/vendor/hermes-gateway';
+import type { ClarifyRequestParams, GatewayEventMap } from '@/vendor/hermes-gateway';
 
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
-/** Pseudo-qid for the single-question shape (it has no qids; never sent on the wire). */
+/** Pseudo-qid for a shared clarify (`clarify.request` has no qids; never sent on the wire). */
 export const SINGLE_QID = 'single';
 
 export interface ClarifyChoiceView { label: string; recommended: boolean }
@@ -13,6 +13,7 @@ export interface ClarifyQuestionView {
   choices: ClarifyChoiceView[] | null;
   multiSelect: boolean;
 }
+/** `batch`: several questions, each locked on its own. */
 export interface ClarifyView { batch: boolean; questions: ClarifyQuestionView[] }
 /** `selected` holds choice labels (suffix stripped — the gateway strips it anyway). */
 export interface ClarifyDraft { selected: string[]; other: string }
@@ -48,10 +49,11 @@ function questionOf(raw: unknown): ClarifyQuestionView | null {
  */
 export function clarifyView(params: unknown): ClarifyView | null {
   if (typeof params !== 'object' || params === null) return null;
-  const p = params as Partial<Record<keyof ClarifyRequestParams, unknown>>;
+  // The `clarify` server request carries `questions` (even just one); `clarify.request` one `question`.
+  const p = params as Partial<Record<keyof ClarifyRequestParams | keyof GatewayEventMap['clarify.request'], unknown>>;
   if (Array.isArray(p.questions) && p.questions.length > 0) {
     const questions = p.questions.map(questionOf);
-    return questions.every((q): q is ClarifyQuestionView => q !== null) ? { batch: true, questions } : null;
+    return questions.every((q): q is ClarifyQuestionView => q !== null) ? { batch: questions.length > 1, questions } : null;
   }
   const question = text(p.question);
   if (question === null) return null;

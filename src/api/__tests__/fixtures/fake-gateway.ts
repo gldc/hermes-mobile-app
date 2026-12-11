@@ -19,7 +19,11 @@ export interface FakeGateway {
   autoOpen: boolean;
 }
 
-export const rpcErr = (code: number, message: string) => ({ __error: { code, message } });
+export const rpcErr = (code: number, message: string, data?: Record<string, unknown>) => ({
+  __error: { code, message, ...(data ? { data } : {}) },
+});
+/** A v1.0.0 typed refusal: code 4001, the reason in `message` and `data.reason`. */
+export const refusal = (reason: string, data: Record<string, unknown> = {}) => rpcErr(4001, reason, { reason, ...data });
 
 export function createFakeGateway(): FakeGateway {
   const gw: FakeGateway = {

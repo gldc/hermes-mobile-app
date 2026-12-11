@@ -7,6 +7,15 @@ import {
   type TurnCommandDeps,
 } from '../src/lib/turn-commands';
 import type { TurnAction, TurnState } from '../src/lib/turn-controller';
+import { createSubmitter } from '../src/lib/submit';
+
+const unsubscribed = () => new RpcError('permission_denied', 4001, { reason: 'permission_denied', field: 'subscription' });
+/** What every submit carries at v1.0.0. */
+const submitted = (session_id: string, text: string) => ({
+  session_id, text, queued: true, clarify_batch: true, submission_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+});
+const stale = () => new RpcError('stale_generation', 4001, { reason: 'stale_generation' });
+const gone = () => new RpcError('not_found', 4001, { reason: 'not_found' });
 
 function harness() {
   const calls: Array<{ method: string; params: unknown }> = [];
@@ -17,6 +26,10 @@ function harness() {
   let live = 'live-1';
   const onCall: Array<(method: string) => void> = [];
   const deps: TurnCommandDeps = {
+    submitter: {
+      send: (...a) => submitter.send(...a),
+      queuedAdmission: () => submitter.queuedAdmission(),
+    },
     call: (async (method: string, params: unknown) => {
       calls.push({ method, params });
       onCall.forEach((f) => f(method));
@@ -31,12 +44,15 @@ function harness() {
       if (a.type === 'submit.sent' && state === 'idle') state = 'waiting';
     },
     liveSessionId: () => live,
+    // The session record: each live id has its own current generation.
+    generation: (sid) => (sid === 'live-1' ? 7 : 9),
     turnState: () => state,
     resumeStored: jest.fn(async () => {
       live = 'live-2';
       return live; // A's ChatTransport.resumeStored() resolves the fresh live id
     }),
     reconnect: jest.fn(async () => {}),
+    reloadHistory: jest.fn(async () => {}),
     setTimer: (fn, ms) => {
       const t = { fn, ms, cancelled: false };
       timers.push(t);
@@ -45,11 +61,54 @@ function harness() {
       };
     },
   };
+  const submitter = createSubmitter(deps);
   const reply = (method: string, ...values: unknown[]) => {
     replies[method] = values;
   };
-  return { deps, calls, actions, timers, reply, onCall, setState: (s: TurnState) => (state = s) };
+  return { deps, submitter, calls, actions, timers, reply, onCall, setState: (s: TurnState) => (state = s) };
 }
+
+describe('one submitter for the composer and the steer fallback', () => {
+  it('a Send after a steer fallback timed out repeats its id, so the message cannot run twice', async () => {
+    const h = harness();
+    h.reply('session.steer', { status: 'rejected' });
+    h.reply('prompt.submit', new RpcError('request timed out', -1));
+    expect(await createTurnCommands(h.deps).steer('go on')).toMatchObject({ kind: 'error' });
+    await h.submitter.send('live-1', 'go on'); // the composer's Send
+    const ids = h.calls.filter((c) => c.method === 'prompt.submit').map((c) => (c.params as { submission_id: string }).submission_id);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+  });
+});
+
+describe('stop on a message that has not started', () => {
+  it('cancels that admission instead of interrupting', async () => {
+    const h = harness();
+    h.reply('prompt.submit', { status: 'queued', admission_id: 'adm-1' });
+    h.reply('prompt.cancel', { status: 'terminal', outcome: 'cancelled', admission_id: 'adm-1' });
+    await h.submitter.send('live-1', 'hi');
+    h.setState('waiting');
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
+    expect(h.calls.slice(1)).toEqual([{ method: 'prompt.cancel', params: { session_id: 'live-1', admission_id: 'adm-1' } }]);
+    expect(h.actions).toEqual([{ type: 'stop.sent' }]);
+  });
+  it('a failed cancel is reported', async () => {
+    const h = harness();
+    h.reply('prompt.submit', { status: 'queued', admission_id: 'adm-1' });
+    h.reply('prompt.cancel', new RpcError('boom', -1));
+    await h.submitter.send('live-1', 'hi');
+    h.setState('waiting');
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: false, message: 'boom' });
+    expect(h.actions.at(-1)).toEqual({ type: 'stop.failed' });
+  });
+  it('a streaming turn is still interrupted', async () => {
+    const h = harness();
+    h.reply('prompt.submit', { status: 'queued', admission_id: 'adm-1' });
+    await h.submitter.send('live-1', 'hi');
+    await createTurnCommands(h.deps).stop();
+    expect(h.calls.at(-1)?.method).toBe('session.interrupt');
+  });
+});
 
 describe('stop', () => {
   it('goes to stopping, interrupts the live session, ignores the result, arms the 15 s fallback', async () => {
@@ -58,20 +117,43 @@ describe('stop', () => {
     const out = await createTurnCommands(h.deps).stop();
     expect(out).toEqual({ ok: true });
     expect(h.actions).toEqual([{ type: 'stop.sent' }]);
-    expect(h.calls).toEqual([{ method: 'session.interrupt', params: { session_id: 'live-1' } }]);
+    expect(h.calls).toEqual([{ method: 'session.interrupt', params: { session_id: 'live-1', execution_generation: 7 } }]);
     expect(h.timers).toHaveLength(1);
     expect(h.timers[0].ms).toBe(STOP_FALLBACK_MS);
   });
-  it('4001 → resumes the stored id and retries once on the new live id', async () => {
+  it('not subscribed → resumes the stored id and retries once on the new live id', async () => {
     const h = harness();
-    h.reply('session.interrupt', new RpcError('session not found', 4001), { status: 'interrupted' });
+    h.reply('session.interrupt', unsubscribed(), { status: 'interrupted' });
     expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
     expect(h.deps.resumeStored).toHaveBeenCalledTimes(1);
-    expect(h.calls.map((c) => c.params)).toEqual([{ session_id: 'live-1' }, { session_id: 'live-2' }]);
+    expect(h.calls.map((c) => c.params)).toEqual([
+      { session_id: 'live-1', execution_generation: 7 },
+      { session_id: 'live-2', execution_generation: 9 },
+    ]);
   });
-  it('4001 twice → stop.failed and an inline error', async () => {
+  it('stale generation, turn still running after the resume → retries with the fresh generation', async () => {
     const h = harness();
-    h.reply('session.interrupt', new RpcError('gone', 4001), new RpcError('gone again', 4001));
+    h.reply('session.interrupt', stale(), {});
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
+    expect(h.deps.resumeStored).toHaveBeenCalledTimes(1);
+    expect(h.calls[1].params).toEqual({ session_id: 'live-2', execution_generation: 9 });
+    expect(h.timers).toHaveLength(1);
+  });
+  it('stale generation and nothing running after the resume → already stopped, no retry, no error', async () => {
+    const h = harness();
+    h.reply('session.interrupt', stale());
+    (h.deps.resumeStored as jest.Mock).mockImplementationOnce(async () => {
+      h.setState('idle'); // the resume seeded running:false
+      return 'live-2';
+    });
+    expect(await createTurnCommands(h.deps).stop()).toEqual({ ok: true });
+    expect(h.calls).toHaveLength(1);
+    expect(h.actions).toEqual([{ type: 'stop.sent' }]);
+    expect(h.timers).toHaveLength(0);
+  });
+  it('refused twice → stop.failed and an inline error', async () => {
+    const h = harness();
+    h.reply('session.interrupt', gone(), new RpcError('gone again', 4001, { reason: 'not_found' }));
     const out = await createTurnCommands(h.deps).stop();
     expect(out).toEqual({ ok: false, message: 'gone again' });
     expect(h.actions).toEqual([{ type: 'stop.sent' }, { type: 'stop.failed' }]);
@@ -161,28 +243,38 @@ describe('steer', () => {
     const h = harness();
     h.reply('session.steer', { status: 'queued', text: 'use tabs' });
     expect(await createTurnCommands(h.deps).steer('use tabs')).toEqual({ kind: 'steered' });
-    expect(h.calls).toEqual([{ method: 'session.steer', params: { session_id: 'live-1', text: 'use tabs' } }]);
+    expect(h.calls).toEqual([{ method: 'session.steer', params: { session_id: 'live-1', execution_generation: 7, text: 'use tabs' } }]);
   });
   it('rejected → prompt.submit with queued:true and submit.sent', async () => {
     const h = harness();
     h.reply('session.steer', { status: 'rejected', text: 'x' });
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
-    expect(h.calls[1]).toEqual({ method: 'prompt.submit', params: { session_id: 'live-1', text: 'x', queued: true } });
+    expect(h.calls[1]).toEqual({ method: 'prompt.submit', params: submitted('live-1', 'x') });
     expect(h.actions).toEqual([{ type: 'submit.sent' }]);
   });
-  it('4010 (agent still building) → queued submit, never a plain submit', async () => {
+  it('stale generation, turn still running → retries the steer with the fresh generation', async () => {
     const h = harness();
-    h.reply('session.steer', new RpcError('agent not ready', 4010));
-    expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
-    expect(h.calls[1].params).toEqual({ session_id: 'live-1', text: 'x', queued: true });
+    h.reply('session.steer', stale(), { status: 'queued', text: 'x' });
+    expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'steered' });
+    expect(h.calls[1].params).toEqual({ session_id: 'live-2', execution_generation: 9, text: 'x' });
   });
-  it('4001 → resume and retry the steer once', async () => {
+  it('stale generation and the turn is over → the text is queued as a new message', async () => {
     const h = harness();
-    h.reply('session.steer', new RpcError('stale', 4001), { status: 'queued', text: 'x' });
+    h.reply('session.steer', stale());
+    (h.deps.resumeStored as jest.Mock).mockImplementationOnce(async () => {
+      h.setState('idle');
+      return 'live-1';
+    });
+    expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
+    expect(h.calls.map((c) => c.method)).toEqual(['session.steer', 'prompt.submit']);
+  });
+  it('not subscribed → resume and retry the steer once', async () => {
+    const h = harness();
+    h.reply('session.steer', unsubscribed(), { status: 'queued', text: 'x' });
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'steered' });
     expect(h.calls.map((c) => c.params)).toEqual([
-      { session_id: 'live-1', text: 'x' },
-      { session_id: 'live-2', text: 'x' },
+      { session_id: 'live-1', execution_generation: 7, text: 'x' },
+      { session_id: 'live-2', execution_generation: 9, text: 'x' },
     ]);
   });
   it('other errors → error outcome, no submit', async () => {
@@ -190,6 +282,14 @@ describe('steer', () => {
     h.reply('session.steer', new RpcError('failed', 5000));
     expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'error', message: 'failed' });
     expect(h.calls).toHaveLength(1);
+  });
+  it('a fallback submit the gateway had already finished reloads history instead of waiting', async () => {
+    const h = harness();
+    h.reply('session.steer', { status: 'rejected', text: 'x' });
+    h.reply('prompt.submit', { status: 'terminal', outcome: 'completed' });
+    expect(await createTurnCommands(h.deps).steer('x')).toEqual({ kind: 'submitted' });
+    expect(h.deps.reloadHistory).toHaveBeenCalledTimes(1);
+    expect(h.actions).toEqual([]);
   });
   it('a failing fallback submit is an error outcome', async () => {
     const h = harness();

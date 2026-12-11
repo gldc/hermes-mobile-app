@@ -24,6 +24,19 @@ function isInterruptClosingRow(m: SessionMessage, text: string, reasoning: strin
   return INTERRUPT_CLOSING_ROW.test(text.trim());
 }
 
+/** What the user typed: a steer row's clean text, and a persisted photo shown as "[Photo]"
+ * rather than its path on the gateway (`@image:<path>`, sometimes followed by "[screenshot]"). */
+function userText(m: SessionMessage): string {
+  if (m.display_kind === 'steer' && m.display_content) return m.display_content;
+  const text = messageText(m);
+  if (!/^@image:/m.test(text)) return text;
+  return text
+    .split('\n')
+    .filter((line) => line !== '[screenshot]')
+    .map((line) => (line.startsWith('@image:') ? '[Photo]' : line))
+    .join('\n');
+}
+
 export function historyToItems(messages: SessionMessage[], nextKey: () => string): ChatItem[] {
   // Pass 1: index tool-call invocations from assistant rows by id ?? call_id.
   // The invocation lives on the assistant row; its result is a later tool row.
@@ -46,7 +59,7 @@ export function historyToItems(messages: SessionMessage[], nextKey: () => string
   const items: ChatItem[] = [];
   for (const m of messages) {
     if (m.role === 'user' || m.role === 'assistant') {
-      const text = messageText(m);
+      const text = m.role === 'user' ? userText(m) : messageText(m);
       const reasoning = m.role === 'assistant' ? reasoningText(m).slice(0, MAX_TOOL_DETAIL) : '';
       if (!text.trim() && !reasoning.trim()) continue; // drop only if nothing to show
       if (isInterruptClosingRow(m, text, reasoning)) {
@@ -59,6 +72,7 @@ export function historyToItems(messages: SessionMessage[], nextKey: () => string
         text,
         complete: true,
         ...(reasoning.trim() ? { reasoning } : {}),
+        ...(m.role === 'user' && m.display_kind === 'steer' ? { steered: true } : {}),
       });
     } else if (m.role === 'tool') {
       const name = m.tool_name?.trim();

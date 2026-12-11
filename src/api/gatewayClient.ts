@@ -3,21 +3,59 @@
 import {
   JsonRpcGatewayClient,
   JsonRpcGatewayError,
+  type CanonicalRpcMethods,
   type ConnectionState,
   type GatewayEvent,
   type RpcMethods,
   type ServerRequestHandler,
 } from '@/vendor/hermes-gateway';
 
-/** A rejected JSON-RPC call, carrying the gateway's numeric error code
- * (e.g. 4009 = session busy, 4001 = stale session) so callers can branch on it
- * without string-matching. -1 = no gateway code (timeout, socket closed, …). */
+/** `error.data` of a hermes-agent v1.0.0 refusal (gateway/session_controls.py). */
+export interface RpcErrorData {
+  reason?: string;
+  field?: string;
+  fields?: string[];
+  detail?: string;
+  revision?: number;
+  execution_generation?: number;
+}
+
+/** A rejected JSON-RPC call. v1.0.0 answers every typed refusal with code 4001, so callers branch
+ * on `reason`, never on the code or the message. -1 = no gateway code (timeout, socket closed, …). */
 export class RpcError extends Error {
-  constructor(message: string, readonly code: number) {
+  constructor(message: string, readonly code: number, readonly data?: RpcErrorData) {
     super(message);
     this.name = 'RpcError';
   }
+
+  get reason(): string | undefined {
+    return this.data?.reason;
+  }
 }
+
+/** Refusals whose message is only the reason code, in words fit for the screen. */
+const REASON_TEXT: Record<string, string> = {
+  not_found: 'This chat no longer exists.',
+  profile_mismatch: 'This profile is not available on the gateway.',
+  runtime_draining: 'The gateway is restarting — try again.',
+  storage_unavailable: "The gateway can't reach its database — try again.",
+};
+
+/** The methods this app calls that the v1.0.0 session authority shapes differently from the
+ * legacy gateway: for these the canonical contract wins. */
+type Canonical =
+  | 'session.create'
+  | 'session.resume'
+  | 'prompt.submit'
+  | 'prompt.cancel'
+  | 'approval.respond'
+  | 'clarify.respond'
+  | 'clarify.lock'
+  | 'session.interrupt'
+  | 'session.steer'
+  | 'session.events.since'
+  | 'session.mutate';
+export type GatewayRpcMethods = Omit<RpcMethods, Canonical> & Pick<CanonicalRpcMethods, Canonical>;
 
 export interface GatewayClientDeps {
   /** Today's makeNativeSocket — no Origin header (spec §4.1, review m1). */
@@ -32,7 +70,10 @@ const WS_OPEN = 1;
 
 function toRpcError(e: unknown): RpcError {
   if (e instanceof RpcError) return e;
-  if (e instanceof JsonRpcGatewayError) return new RpcError(e.message, e.code ?? -1);
+  if (e instanceof JsonRpcGatewayError) {
+    const data = typeof e.data === 'object' && e.data !== null ? (e.data as RpcErrorData) : undefined;
+    return new RpcError(REASON_TEXT[data?.reason ?? ''] ?? e.message, e.code ?? -1, data);
+  }
   return new RpcError(e instanceof Error ? e.message : String(e), -1);
 }
 
@@ -64,9 +105,10 @@ export class GatewayClient {
     });
   }
 
-  /** Resolves only after socket open AND `gateway.ready` AND one macrotask tick,
-   * so the channel's `client.capabilities` frame is on the wire before the caller
-   * sends `session.resume` (review M2). Zombie-safe: drops any current socket first. */
+  /** Resolves only after socket open AND `gateway.ready` AND one macrotask tick, so the
+   * channel's handshake frame (`client.hello {capabilities: {server_requests: true}}`) is on the
+   * wire before the caller sends `session.resume` (review M2). Zombie-safe: drops any current
+   * socket first. */
   async connect(url: string): Promise<void> {
     this.inner.invalidate(); // no-op without a socket; drops a zombie/half-open one
     const ready = new Promise<void>((resolve, reject) => {
@@ -92,7 +134,7 @@ export class GatewayClient {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
-    await new Promise<void>((r) => setTimeout(r, 0)); // one macrotask: capabilities frame already sent
+    await new Promise<void>((r) => setTimeout(r, 0)); // one macrotask: handshake frame already sent
   }
 
   invalidate(): void {
@@ -109,12 +151,12 @@ export class GatewayClient {
     return this.inner.connectionState === 'open' && this.socket?.readyState === WS_OPEN;
   }
 
-  call<M extends keyof RpcMethods>(
+  call<M extends keyof GatewayRpcMethods>(
     method: M,
-    params: RpcMethods[M]['params'],
-  ): Promise<RpcMethods[M]['result']> {
+    params: GatewayRpcMethods[M]['params'],
+  ): Promise<GatewayRpcMethods[M]['result']> {
     return this.inner
-      .request<RpcMethods[M]['result']>(method, params as unknown as Record<string, unknown>)
+      .request<GatewayRpcMethods[M]['result']>(method, params as unknown as Record<string, unknown>)
       .catch((e: unknown) => {
         throw toRpcError(e);
       });

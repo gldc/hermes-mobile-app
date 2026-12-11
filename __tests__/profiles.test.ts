@@ -114,6 +114,21 @@ describe('listSessionsForProfile', () => {
     expect(res.sessions[0].id).toBe('s1');
   });
 
+  it.each([null, 'work'])('shows a photo in a preview as [Photo], not its gateway path (profile %s)', async (profile) => {
+    const f = fakeFetch(200, {
+      sessions: [
+        { id: 's1', preview: 'Photo test one @image:/private/tmp/c...' },
+        { id: 's2', preview: '@image:/root/.hermes/images/a.jpg [screenshot] and b' },
+        { id: 's3', preview: null },
+      ],
+      total: 3,
+      limit: 40,
+      offset: 0,
+    });
+    const res = await listSessionsForProfile(client(f), profile);
+    expect(res.sessions.map((s) => s.preview)).toEqual(['Photo test one [Photo]', '[Photo] and b', null]);
+  });
+
   it('URL-encodes the profile and threads the offset', async () => {
     const f = fakeFetch(200, { sessions: [], total: 0, limit: 40, offset: 40 });
     await listSessionsForProfile(client(f), 'my profile', 40);
@@ -125,21 +140,22 @@ describe('listSessionsForProfile', () => {
 
 describe('profile threading on session mutations', () => {
   it('renameSession adds the profile body field only when targeted', async () => {
-    const f = fakeFetch(200, { ok: true, title: 'x' });
+    const f = fakeFetch(200, { ok: true, title: 'x', runtime_revision: 1, runtime_generation: 1 });
     const c = client(f);
     await renameSession(c, 'abc', 'x', 'work');
-    expect(JSON.parse(f.calls[0].init.body as string)).toEqual({ title: 'x', profile: 'work' });
+    expect(JSON.parse(f.calls[1].init.body as string)).toMatchObject({ title: 'x', profile: 'work' });
     await renameSession(c, 'abc', 'x', null);
-    expect(JSON.parse(f.calls[1].init.body as string)).toEqual({ title: 'x' });
+    expect(JSON.parse(f.calls[3].init.body as string)).not.toHaveProperty('profile');
   });
 
   it('deleteSession adds ?profile= only when targeted', async () => {
-    const f = fakeFetch(200, { ok: true });
+    const f = fakeFetch(200, { ok: true, runtime_revision: 1, runtime_generation: 1 });
     const c = client(f);
     await deleteSession(c, 'abc', 'work');
-    expect(f.calls[0].url).toBe('http://h/api/sessions/abc?profile=work');
+    expect(f.calls[0].url).toBe('http://h/api/sessions/abc/mutation-snapshot?profile=work');
+    expect(f.calls[1].url).toContain('&profile=work');
     await deleteSession(c, 'abc');
-    expect(f.calls[1].url).toBe('http://h/api/sessions/abc');
+    expect(f.calls[3].url).not.toContain('profile=');
   });
 
   it('getMessages adds ?profile= only when targeted', async () => {

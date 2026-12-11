@@ -62,6 +62,12 @@ Job object shape (created in `cron/jobs.py:672-706`, normalized by `_normalize_j
 Evidence: `web_server.py:6209-6217`. `job_id` may be the id or the (unambiguous) job name
 (`resolve_job_ref`, `cron/jobs.py:737-759`).
 
+## Jobs created by the agent from an app chat (v1.0.0)
+
+The app creates sessions with `source: "tui"`, never `gui` (a `gui` session's jobs deliver to the
+desktop inbox). With `deliver` omitted such a job writes its result into the originating chat,
+with no push; a push needs `deliver: "mobile"`.
+
 ## Create — SUPPORTED
 
 `POST /api/cron/jobs?profile=default`

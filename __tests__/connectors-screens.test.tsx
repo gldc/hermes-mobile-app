@@ -219,7 +219,7 @@ describe('Connectors list', () => {
     mockList.mockRejectedValue(new HttpError(404, 'Not Found'));
     await open('/connectors');
     expect(screen.getByText('Connectors aren’t available')).toBeTruthy();
-    expect(screen.getByText("This gateway doesn't support connectors (needs Hermes 0.21.5 or later).")).toBeTruthy();
+    expect(screen.getByText("This gateway doesn't support connectors (needs Hermes 1.0.0 or later).")).toBeTruthy();
   });
 
   it('no connectors: the empty state', async () => {
@@ -590,6 +590,18 @@ describe('Connectors list — reload', () => {
     expect(screen.getByText('Reloaded for this chat only.')).toBeTruthy();
   });
 
+  it('a reload with servers that did not connect names them', async () => {
+    reloadOutcome = { kind: 'reloaded', thisChatOnly: false, unavailable: ['linear', 'asana'] };
+    publishSessionMcpTarget(owner, target(true));
+    markMcpChanged();
+    await open('/connectors');
+    await act(async () => {
+      await fireEvent.press(reloadButton());
+    });
+    await answerAlert('Reload');
+    expect(screen.getByText('Reloaded. Did not connect: linear, asana.')).toBeTruthy();
+  });
+
   it('a failed reload keeps the banner and shows the gateway message', async () => {
     reloadOutcome = { kind: 'error', message: 'compute-host reload_mcp failed: boom' };
     publishSessionMcpTarget(owner, target(true));
@@ -602,6 +614,24 @@ describe('Connectors list — reload', () => {
     expect(banner()).toBeTruthy();
     expect(screen.getByText('compute-host reload_mcp failed: boom')).toBeTruthy();
     expect(getMcpChangePending()).toBe(true);
+  });
+
+  it('a failed reload still re-reads the list and status, so the status lines are current', async () => {
+    reloadOutcome = { kind: 'error', message: 'Connectors did not connect: linear' };
+    publishSessionMcpTarget(owner, target(true));
+    markMcpChanged();
+    await open('/connectors');
+    const listBefore = mockList.mock.calls.length;
+    const statusBefore = statusCalls;
+    await act(async () => {
+      await fireEvent.press(reloadButton());
+    });
+    await answerAlert('Reload');
+    await flush();
+    expect(mockList.mock.calls.length).toBeGreaterThan(listBefore);
+    expect(statusCalls).toBeGreaterThan(statusBefore);
+    expect(screen.getByText('Connectors did not connect: linear')).toBeTruthy();
+    expect(banner()).toBeTruthy();
   });
 
   it('a reload that never answered is reported as unknown, and the banner stays', async () => {

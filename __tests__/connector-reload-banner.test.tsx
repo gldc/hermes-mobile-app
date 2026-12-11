@@ -27,6 +27,8 @@ test('while reloading the button is disabled and says so', async () => {
   await render(<ConnectorReloadBanner running disabledReason={null} note={null} onReload={noop} />);
   expect(screen.getByRole('button', { name: 'Reload now' })).toBeDisabled();
   expect(screen.getByText('Reloading…')).toBeTruthy();
+  // The gateway waits on a connector it cannot reach before it answers.
+  expect(screen.getByText('This can take a minute if a connector can’t be reached.')).toBeTruthy();
 });
 
 test('an error note is shown in the danger colour', async () => {

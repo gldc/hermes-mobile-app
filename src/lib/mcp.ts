@@ -1,25 +1,7 @@
 // src/lib/mcp.ts — pure logic for the Connectors screens (spec §5, §8). No I/O.
-import { McpAlreadyAddedError, McpPreflightError, type McpCatalogEntry, type McpServer } from '@/api/mcp';
+import { McpPreflightError, type McpServer } from '@/api/mcp';
 import type { McpRuntimeRow, McpTestOutcome } from '@/api/mcpSession';
 import { AuthError, HttpError } from '@/api/restClient';
-
-// --- catalog ---------------------------------------------------------------
-
-/** Entries the app can add: remote, with no local install step. Sorted by name. */
-export function remoteCatalogEntries(entries: McpCatalogEntry[]): McpCatalogEntry[] {
-  return entries
-    .filter((e) => e.transport === 'http' && !e.needs_install)
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/** Case-insensitive substring match over name and description. */
-export function filterCatalog(entries: McpCatalogEntry[], query: string): McpCatalogEntry[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return entries;
-  return entries.filter(
-    (e) => e.name.toLowerCase().includes(q) || (e.description ?? '').toLowerCase().includes(q),
-  );
-}
 
 // --- custom server form ----------------------------------------------------
 
@@ -216,14 +198,9 @@ export function testSummary(outcome: { tools: unknown[]; prompts: number; resour
   return parts.join(' · ');
 }
 
-/** Catalog credential fields are masked unless the name says the value is not a secret (spec §5.9). */
-export function isPlainEnvField(name: string): boolean {
-  return /_(URL|HOST|ID)$/i.test(name);
-}
-
 // --- errors (spec §8) ------------------------------------------------------
 
-export type ConnectorAction = 'list' | 'catalog' | 'add' | 'install' | 'switch' | 'remove' | 'signin';
+export type ConnectorAction = 'list' | 'add' | 'switch' | 'remove' | 'signin';
 
 export type ConnectorError =
   | { kind: 'auth' }
@@ -231,11 +208,10 @@ export type ConnectorError =
   | { kind: 'gone'; message: string }
   | { kind: 'message'; message: string };
 
-const UNSUPPORTED = "This gateway doesn't support connectors (needs Hermes 0.21.5 or later).";
+const UNSUPPORTED = "This gateway doesn't support connectors (needs Hermes 1.0.0 or later).";
 const GONE = 'This connector no longer exists.';
 const UNREACHABLE = 'Gateway unreachable — check your VPN or Wi-Fi.';
 
-const isRead = (a: ConnectorAction): boolean => a === 'list' || a === 'catalog';
 const isServerAction = (a: ConnectorAction): boolean => a === 'switch' || a === 'remove' || a === 'signin';
 
 /** Map a failed connector request to what the screen does and says. */
@@ -244,18 +220,16 @@ export function connectorError(error: unknown, action: ConnectorAction): Connect
   // The fast request before a slow one failed: nothing was sent, so this is about reaching
   // the gateway, not about the action.
   if (error instanceof McpPreflightError) return connectorError(error.reason, 'list');
-  if (error instanceof McpAlreadyAddedError) return { kind: 'message', message: error.message };
   if (error instanceof HttpError) {
     if (error.status === 404) {
       const bare = /^not found$/i.test(error.message) || error.message.startsWith('HTTP 404 on ');
-      if (isRead(action) && bare) return { kind: 'unsupported', message: UNSUPPORTED };
+      if (action === 'list' && bare) return { kind: 'unsupported', message: UNSUPPORTED };
       if (isServerAction(action)) return { kind: 'gone', message: GONE };
     }
     if (error.status === 0) {
-      const write = action === 'add' || action === 'install';
       return {
         kind: 'message',
-        message: `The gateway did not answer in time.${write ? ' Check the list before trying again.' : ''}`,
+        message: `The gateway did not answer in time.${action === 'add' ? ' Check the list before trying again.' : ''}`,
       };
     }
     // RestClient surfaces only a string `detail`; without one (a FastAPI 422 carries a list)
@@ -272,7 +246,7 @@ export function connectorError(error: unknown, action: ConnectorAction): Connect
     return { kind: 'message', message: error.message };
   }
   // An old gateway answers unknown /api paths with its HTML shell: res.json() throws SyntaxError.
-  if (error instanceof SyntaxError && isRead(action)) return { kind: 'unsupported', message: UNSUPPORTED };
+  if (error instanceof SyntaxError && action === 'list') return { kind: 'unsupported', message: UNSUPPORTED };
   return { kind: 'message', message: UNREACHABLE };
 }
 
@@ -454,17 +428,6 @@ export interface SecretField {
   required: boolean;
 }
 
-/** One field per variable a catalog entry declares: labelled by the gateway's prompt (or
- * the variable's name), masked unless `isPlainEnvField`. */
-export function secretFieldsForEntry(entry: McpCatalogEntry): SecretField[] {
-  return (entry.required_env ?? []).map((e) => ({
-    key: e.name,
-    label: e.prompt?.trim() || e.name,
-    masked: !isPlainEnvField(e.name),
-    required: Boolean(e.required),
-  }));
-}
-
 /** The trimmed, non-blank values to send, and the first required field left blank (or null). */
 export function collectSecretValues(
   fields: SecretField[],
@@ -478,13 +441,6 @@ export function collectSecretValues(
     else if (field.required && !missing) missing = field;
   }
   return { env, missing };
-}
-
-/** How a catalog entry authenticates, in words. */
-export function catalogAuthLabel(entry: McpCatalogEntry): string {
-  if (entry.auth_type === 'oauth') return 'OAuth sign-in';
-  if (!entry.auth_type || entry.auth_type === 'none') return 'No sign-in needed';
-  return entry.auth_type;
 }
 
 /** "Sign in again" only when the last test saw a token on the gateway; otherwise "Sign in". */

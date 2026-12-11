@@ -51,8 +51,9 @@ export async function mcpServerStatus(call: GatewayClient['call'], profile?: str
 }
 
 export type McpReloadOutcome =
-  /** `thisChatOnly`: the chat runs on a compute host, which reloaded only itself. */
-  | { kind: 'reloaded'; thisChatOnly: boolean }
+  /** `thisChatOnly`: the chat runs on a compute host, which reloaded only itself.
+   * `unavailable`: configured servers that did not connect, when there are any. */
+  | { kind: 'reloaded'; thisChatOnly: boolean; unavailable?: string[] }
   /** The call never came back (socket closed, timeout): the gateway may or may not have reloaded. */
   | { kind: 'unknown' }
   | { kind: 'error'; message: string };
@@ -66,10 +67,18 @@ export async function reloadMcp(call: GatewayClient['call'], sessionId?: string 
   try {
     const res = await call('reload.mcp', sessionId ? { session_id: sessionId, confirm: true } : { confirm: true });
     if (res.status !== 'reloaded') return { kind: 'error', message: res.message || 'The gateway did not reload.' };
-    return { kind: 'reloaded', thisChatOnly: res.turn_isolation === true };
+    return {
+      kind: 'reloaded',
+      thisChatOnly: res.turn_isolation === true,
+      ...(res.unavailable?.length ? { unavailable: res.unavailable } : {}),
+    };
   } catch (e) {
     // -1 = no gateway error code: the socket closed or the call timed out before an answer.
     if (e instanceof RpcError && e.code === -1) return { kind: 'unknown' };
+    // Without a session the gateway refuses outright when a server is down; `detail` names them.
+    if (e instanceof RpcError && e.reason === 'mcp_servers_unavailable' && typeof e.data?.detail === 'string') {
+      return { kind: 'error', message: `Connectors ${e.data.detail}` };
+    }
     return { kind: 'error', message: e instanceof Error ? e.message : String(e) };
   }
 }

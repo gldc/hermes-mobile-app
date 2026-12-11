@@ -38,9 +38,14 @@ export function ConnectorReloadBanner({
         Reload the gateway’s connectors to apply them now, or they apply when the gateway restarts.
       </Text>
       {running ? (
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <ActivityIndicator color={colors.textDim} />
-          <Text style={{ color: colors.textDim, fontSize: 14 }}>Reloading…</Text>
+        <View style={{ gap: 4 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <ActivityIndicator color={colors.textDim} />
+            <Text style={{ color: colors.textDim, fontSize: 14 }}>Reloading…</Text>
+          </View>
+          <Text style={{ color: colors.textFaint, fontSize: 13 }}>
+            This can take a minute if a connector can’t be reached.
+          </Text>
         </View>
       ) : null}
       {disabledReason && !running ? (

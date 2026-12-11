@@ -6,7 +6,15 @@ export type CompleteStatus = 'complete' | 'error' | 'interrupted';
 
 export type RequestKind = 'approval' | 'clarify' | 'secure-entry' | 'vault-declined';
 export type RequestStatus = 'pending' | 'answering' | 'answered' | 'skipped' | 'cancelled';
-export type CancelReason = 'interrupted' | 'timeout' | 'resolved' | 'session_closed' | 'shutdown';
+/** `settled`: a prompt ended without our answer (expired, or answered elsewhere; the wire does
+ * not say which). The rest are `request.cancel` reasons. */
+export type CancelReason = 'interrupted' | 'timeout' | 'resolved' | 'session_closed' | 'shutdown' | 'settled';
+
+/** Approvals and shared clarifies are session prompts, not server requests: their card id is
+ * `prompt:<prompt_id>` and their params are the prompt payload. */
+const PROMPT_PREFIX = 'prompt:';
+export const promptCardId = (promptId: string): string => `${PROMPT_PREFIX}${promptId}`;
+export const isPromptCard = (id: string): boolean => id.startsWith(PROMPT_PREFIX);
 
 export interface RequestCardState {
   id: string;
@@ -15,7 +23,6 @@ export interface RequestCardState {
   params: unknown;
   status: RequestStatus;
   cancelReason?: CancelReason;
-  legacy: boolean;
   receivedAt: number;
   lockedAnswers?: Record<string, unknown>;
   anchorKey: string | null;
@@ -30,7 +37,9 @@ export type RequestAction =
   | { type: 'request.answered'; id: string; skipped?: boolean; resolution?: string }
   | { type: 'request.failed'; id: string }
   | { type: 'request.locked'; id: string; qid: string; answer: unknown }
-  | { type: 'request.cancelled'; id: string; reason: CancelReason };
+  | { type: 'request.cancelled'; id: string; reason: CancelReason }
+  /** `approval.settled` / `clarify.settled`. A card we are answering is left to the RPC result. */
+  | { type: 'request.settled'; id: string };
 
 export interface TurnModel {
   turn: TurnState;
@@ -40,15 +49,16 @@ export interface TurnModel {
 
 export type TurnAction =
   | { type: 'submit.sent' }
+  /** The gateway had already run this submission: no turn events will follow. */
+  | { type: 'submit.finished' }
   | { type: 'event.message.start'; replayed: boolean }
-  | { type: 'event.message.complete'; status: CompleteStatus; replayed: boolean }
+  | { type: 'event.message.complete'; status: CompleteStatus; replayed: boolean; generation?: number }
   | { type: 'event.error'; replayed: boolean }
   | { type: 'stop.sent' }
   | { type: 'stop.failed' }
-  /** `openRequestIds` (additive): ids this same resume re-delivered via `open_requests`. The
-   * channel delivers them BEFORE the resume resolves, so they are already pending again here. */
+  /** `openRequestIds`: the card ids this resume lists as open (`open_requests` and `prompts`).
+   * Their cards are already pending again here. */
   | { type: 'resume.seeded'; running: boolean; openRequestIds?: readonly string[] }
-  | { type: 'socket.lost' }
   | RequestAction;
 
 export function initialTurnModel(): TurnModel {
@@ -57,23 +67,31 @@ export function initialTurnModel(): TurnModel {
 
 const OPEN: ReadonlySet<RequestStatus> = new Set(['pending', 'answering']);
 
-/** Close still-open LEGACY (0.20.4) approval cards: the old gateway force-denies them at turn
- * end and they cannot be answered across a dead socket. 0.21.5 cards close on request.cancel. */
-function closeLegacy(requests: RequestCardState[], reason: CancelReason): RequestCardState[] {
-  if (!requests.some((r) => r.legacy && OPEN.has(r.status))) return requests;
-  return requests.map((r) =>
-    r.legacy && OPEN.has(r.status) ? { ...r, status: 'cancelled', cancelReason: reason } : r,
-  );
+function generationOf(card: RequestCardState): number | null {
+  const g = (card.params as { execution_generation?: unknown } | null | undefined)?.execution_generation;
+  return typeof g === 'number' ? g : null;
 }
 
-/** `resume.seeded{running:false}`: no server request can be open on an idle session (0.21.5's
- * live status is 'waiting' while any prompt is pending, and that seeds running), so every open
- * 0.21.5 card was withdrawn while the socket was down (review I2). Cards re-delivered by this
- * same resume stay open; legacy cards are socket.lost's job; settled cards keep their outcome. */
-function closeWithdrawn(requests: RequestCardState[], keep: readonly string[] = []): RequestCardState[] {
-  const withdrawn = (r: RequestCardState) => !r.legacy && OPEN.has(r.status) && !keep.includes(r.id);
-  if (!requests.some(withdrawn)) return requests;
-  return requests.map((r) => (withdrawn(r) ? { ...r, status: 'cancelled', cancelReason: 'session_closed' } : r));
+/** A turn ended: its prompts, and any older one, can no longer be answered. A newer generation's
+ * prompt stays (a replay can deliver an older turn's `message.complete` after it). */
+function closeEnded(requests: RequestCardState[], generation: number | undefined, reason: CancelReason): RequestCardState[] {
+  const ended = (r: RequestCardState) => {
+    const g = generationOf(r);
+    return generation !== undefined && isPromptCard(r.id) && r.status === 'pending' && g !== null && g <= generation;
+  };
+  if (!requests.some(ended)) return requests;
+  return requests.map((r) => (ended(r) ? { ...r, status: 'cancelled', cancelReason: reason } : r));
+}
+
+/** `resume.seeded`: the resume lists everything still open (`prompts`, `open_requests`), so any
+ * other open card ended while we were not looking, running or not. Settled cards keep their
+ * outcome. */
+function closeUnlisted(requests: RequestCardState[], listed: readonly string[] = []): RequestCardState[] {
+  const gone = (r: RequestCardState) => OPEN.has(r.status) && !listed.includes(r.id);
+  if (!requests.some(gone)) return requests;
+  return requests.map((r) =>
+    gone(r) ? { ...r, status: 'cancelled', cancelReason: isPromptCard(r.id) ? 'settled' : 'session_closed' } : r,
+  );
 }
 
 function mapCard(
@@ -117,7 +135,6 @@ function reduceRequests(requests: RequestCardState[], a: RequestAction): Request
         kind: a.card.kind,
         method: a.card.method,
         params: a.card.params,
-        legacy: a.card.legacy,
         status: 'pending',
         cancelReason: undefined,
         resolution: undefined,
@@ -148,6 +165,10 @@ function reduceRequests(requests: RequestCardState[], a: RequestAction): Request
       return mapCard(requests, a.id, (r) =>
         OPEN.has(r.status) ? { ...r, status: 'cancelled', cancelReason: a.reason } : r,
       );
+    case 'request.settled':
+      return mapCard(requests, a.id, (r) =>
+        r.status === 'pending' ? { ...r, status: 'cancelled', cancelReason: 'settled' } : r,
+      );
   }
 }
 
@@ -155,6 +176,8 @@ export function reduceTurn(model: TurnModel, action: TurnAction): TurnModel {
   switch (action.type) {
     case 'submit.sent':
       return model.turn === 'idle' ? { ...model, turn: 'waiting', lastStatus: null } : model;
+    case 'submit.finished':
+      return model.turn === 'waiting' || model.turn === 'stopping' ? { ...model, turn: 'idle' } : model;
     case 'event.message.start':
       return { ...model, turn: 'streaming', lastStatus: null };
     case 'event.message.complete':
@@ -162,7 +185,7 @@ export function reduceTurn(model: TurnModel, action: TurnAction): TurnModel {
         ...model,
         turn: 'idle',
         lastStatus: action.status,
-        requests: closeLegacy(model.requests, action.status === 'interrupted' ? 'interrupted' : 'session_closed'),
+        requests: closeEnded(model.requests, action.generation, action.status === 'interrupted' ? 'interrupted' : 'settled'),
       };
     case 'event.error':
       // Before message.start an error means no message.complete will follow (review M6).
@@ -171,14 +194,12 @@ export function reduceTurn(model: TurnModel, action: TurnAction): TurnModel {
       return model.turn === 'waiting' || model.turn === 'streaming' ? { ...model, turn: 'stopping' } : model;
     case 'stop.failed':
       return model.turn === 'stopping' ? { ...model, turn: 'streaming' } : model;
-    case 'resume.seeded':
-      if (!action.running) {
-        return { ...model, turn: 'idle', requests: closeWithdrawn(model.requests, action.openRequestIds) };
-      }
+    case 'resume.seeded': {
+      const requests = closeUnlisted(model.requests, action.openRequestIds);
+      if (!action.running) return { ...model, turn: 'idle', requests };
       // A Stop already in flight stays 'stopping' until message.complete arrives.
-      return { ...model, turn: model.turn === 'stopping' ? 'stopping' : 'streaming' };
-    case 'socket.lost':
-      return { ...model, requests: closeLegacy(model.requests, 'session_closed') };
+      return { ...model, turn: model.turn === 'stopping' ? 'stopping' : 'streaming', requests };
+    }
     default: {
       const requests = reduceRequests(model.requests, action);
       return requests === model.requests ? model : { ...model, requests };
@@ -194,18 +215,32 @@ export function shouldFireSideEffects(action: TurnAction): boolean {
 // ── event → action mapping ──
 
 export function completeStatus(payload: unknown): CompleteStatus {
-  const s = (payload as { status?: unknown } | null | undefined)?.status;
-  return s === 'error' || s === 'interrupted' ? s : 'complete';
+  const p = payload as { status?: unknown; outcome?: unknown } | null | undefined;
+  // A queued message that was cancelled before it ran completes with only an `outcome`.
+  if (p?.status === undefined && p?.outcome === 'cancelled') return 'interrupted';
+  return p?.status === 'error' || p?.status === 'interrupted' ? p.status : 'complete';
+}
+
+/** What to show for a failed turn: the gateway's explanation arrives as the reply `text`,
+ * marked by `error_surface`; without that mark `text` is partial output. */
+export function turnErrorText(payload: unknown): string {
+  const p = payload as { text?: unknown; error_surface?: unknown } | null | undefined;
+  return p?.error_surface && typeof p.text === 'string' && p.text ? p.text : 'The turn failed.';
 }
 
 /** The turn-state action a gateway event implies, or null. */
-export function turnActionFor(e: { type: string; payload?: unknown; replayed?: boolean }): TurnAction | null {
+export function turnActionFor(e: { type: string; payload?: unknown; replayed?: boolean; execution_generation?: unknown }): TurnAction | null {
   const replayed = e.replayed === true;
   switch (e.type) {
     case 'message.start':
       return { type: 'event.message.start', replayed };
     case 'message.complete':
-      return { type: 'event.message.complete', status: completeStatus(e.payload), replayed };
+      return {
+        type: 'event.message.complete',
+        status: completeStatus(e.payload),
+        replayed,
+        ...(typeof e.execution_generation === 'number' ? { generation: e.execution_generation } : {}),
+      };
     case 'error':
       return { type: 'event.error', replayed };
     default:
@@ -213,19 +248,9 @@ export function turnActionFor(e: { type: string; payload?: unknown; replayed?: b
   }
 }
 
-/** Is a turn running, per a `session.resume` result (0.21.5 `running`/`status`, both tags `inflight`)? */
-export function resumeRunning(res: {
-  running?: boolean | null;
-  status?: string | null;
-  inflight?: { streaming?: boolean } | null;
-}): boolean {
-  return (
-    res.running === true ||
-    res.inflight?.streaming === true ||
-    res.status === 'working' ||
-    res.status === 'waiting' ||
-    res.status === 'starting'
-  );
+/** Is a turn running, per a `session.resume` result? */
+export function resumeRunning(res: { running?: boolean | null }): boolean {
+  return res.running === true;
 }
 
 // ── request helpers ──
@@ -234,7 +259,6 @@ const VAULT = new Set(['vault.unlock_prompt', 'vault.save_login', 'vault.code'])
 
 /** null ⇒ not mobile-supported: the handler declines and the channel answers -32601. */
 export function kindForMethod(method: string): RequestKind | null {
-  if (method === 'approval') return 'approval';
   if (method === 'clarify') return 'clarify';
   if (method === 'sudo' || method === 'secret') return 'secure-entry';
   if (VAULT.has(method)) return 'vault-declined';
@@ -247,6 +271,7 @@ const LABELS: Record<CancelReason, string> = {
   resolved: 'Answered elsewhere',
   session_closed: 'Closed',
   shutdown: 'Closed',
+  settled: 'No longer open',
 };
 
 export function cancelLabel(reason: CancelReason): string {
@@ -314,16 +339,4 @@ export function composerMode(model: TurnModel, hasText: boolean, hasImage: boole
     case 'stopping':
       return { kind: 'stop+steer', stopEnabled: false, steerEnabled: false };
   }
-}
-
-/** 0.21.5 approvals resolve per request id (all actionable). Legacy approvals resolve the OLDEST
- *  pending one server-side, so only the oldest unresolved legacy card is actionable (spec §6.1). */
-export function isApprovalActionable(requests: RequestCardState[], id: string): boolean {
-  const card = requests.find((r) => r.id === id);
-  if (!card || card.kind !== 'approval' || card.status !== 'pending') return false;
-  if (!card.legacy) return true;
-  const oldest = requests.find(
-    (r) => r.kind === 'approval' && r.legacy && (r.status === 'pending' || r.status === 'answering'),
-  );
-  return oldest?.id === id;
 }

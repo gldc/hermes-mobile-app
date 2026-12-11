@@ -7,7 +7,12 @@ import { act, fireEvent, renderRouter, screen } from 'expo-router/testing-librar
 import { useEffect } from 'react';
 import { Text } from 'react-native';
 import { Sidebar } from '../src/components/sidebar';
-import { __resetDraftChatStore, setStartedDraft } from '../src/draft-chat-store';
+import {
+  __resetDraftChatStore,
+  closeDraftScreen,
+  openDraftScreen,
+  setStartedDraft,
+} from '../src/draft-chat-store';
 
 jest.mock('../src/components/icon', () => ({ Icon: () => null }));
 jest.mock('expo-haptics', () => ({ impactAsync: jest.fn(async () => {}), ImpactFeedbackStyle: { Light: 'light' } }));
@@ -30,10 +35,15 @@ jest.mock('../src/connection', () => ({
 // Each chat screen instance counts its mounts, so a remount (a real navigation) is observable
 // even when the path does not change (/chat/new → /chat/new).
 let mounts = 0;
+let sendFirstMessage: (sessionId: string) => void;
 function ChatStub() {
   const { id } = useLocalSearchParams<{ id: string }>();
   useEffect(() => {
     mounts++;
+    const self = {};
+    openDraftScreen(self);
+    sendFirstMessage = (sessionId) => setStartedDraft(self, sessionId);
+    return () => closeDraftScreen(self);
   }, []);
   return (
     <>
@@ -67,7 +77,7 @@ test('New chat on an unstarted draft stays put', async () => {
 
 test('New chat after the draft minted its session opens a fresh chat', async () => {
   await openChat('/chat/new');
-  setStartedDraft('s-draft');
+  sendFirstMessage('s-draft');
   await act(async () => fireEvent.press(screen.getByLabelText('New chat')));
   expect(pathname()).toBe('/chat/new');
   expect(mounts).toBe(2);
@@ -75,7 +85,7 @@ test('New chat after the draft minted its session opens a fresh chat', async () 
 
 test("the started draft's own Recents row is already on screen", async () => {
   await openChat('/chat/new');
-  setStartedDraft('s-draft');
+  sendFirstMessage('s-draft');
   await act(async () => fireEvent.press(screen.getByText('Ping test')));
   expect(pathname()).toBe('/chat/new');
   expect(mounts).toBe(1);

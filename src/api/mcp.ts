@@ -16,8 +16,6 @@ const flowPath = (flowId: string): string => `/api/mcp/oauth/flows/${enc(flowId)
 /** The gateway waits up to 30 s for the authorization URL before answering. */
 export const OAUTH_START_TIMEOUT_MS = 45_000;
 
-/** Installing a catalog entry connects to the server to list its tools (up to ~40 s). */
-export const INSTALL_TIMEOUT_MS = 45_000;
 
 /** Values shorter than this are not searched for in error text (they would match by accident). */
 export const MIN_SECRET_LENGTH = 4;
@@ -59,40 +57,9 @@ export interface McpOauthFlow {
   tools?: McpTool[];
 }
 
-export interface McpCatalogEnv {
-  name: string;
-  prompt: string;
-  required: boolean;
-}
-
-export interface McpCatalogEntry {
-  name: string;
-  description: string;
-  connector_slug: string | null;
-  source: string | null;
-  transport: string;
-  auth_type: string;
-  required_env: McpCatalogEnv[];
-  url: string | null;
-  needs_install: boolean;
-  installed: boolean;
-  enabled: boolean;
-}
-
-export interface McpCatalog {
-  entries: McpCatalogEntry[];
-  diagnostics: { name: string; kind: string; message: string }[];
-}
-
 export type McpAddBody =
   | { name: string; url: string; auth: 'none' | 'oauth' }
   | { name: string; url: string; auth: 'header'; bearer_token: string };
-
-export interface McpInstallResult {
-  ok: boolean;
-  name: string;
-  background: boolean;
-}
 
 // --- secret-safe errors (spec §5.9) ---------------------------------------
 
@@ -176,21 +143,12 @@ export class McpPreflightError extends Error {
   }
 }
 
-/** A catalog entry whose name is already configured: installing it again would overwrite it. */
-export class McpAlreadyAddedError extends Error {
-  constructor(readonly serverName: string) {
-    super('This connector is already added.');
-    this.name = 'McpAlreadyAddedError';
-  }
-}
-
 /** The fast request that must precede a slow one: the gateway writes rotated cookies back
  * only when a handler returns, so a refresh-token rotation must ride a request that
- * finishes quickly, never the slow one that follows. It carries no secret, so it runs
- * outside `withSecrets`. Returns the server list it read. */
-async function preflight(rest: Rest, profile?: string | null): Promise<McpServer[]> {
+ * finishes quickly, never the slow one that follows. */
+async function preflight(rest: Rest, profile?: string | null): Promise<void> {
   try {
-    return await listMcpServers(rest, profile);
+    await listMcpServers(rest, profile);
   } catch (e) {
     if (e instanceof AuthError) throw e;
     throw new McpPreflightError(e);
@@ -216,33 +174,4 @@ export function getMcpOauthFlow(rest: Rest, flowId: string): Promise<McpOauthFlo
 /** Cancel a flow. `status` is the flow's status AFTER the cancel — 'approved' means it had already succeeded. */
 export function cancelMcpOauthFlow(rest: Rest, flowId: string): Promise<{ ok: boolean; status: string }> {
   return rest.del<{ ok: boolean; status: string }>(flowPath(flowId));
-}
-
-// --- catalog ---------------------------------------------------------------
-
-export function listMcpCatalog(rest: Rest, profile?: string | null): Promise<McpCatalog> {
-  return rest.get<McpCatalog>(`/api/mcp/catalog${profileQuery(profile, '?')}`);
-}
-
-/** Install a catalog entry: the fast request, then the slow POST (the gateway connects to
- * the server while installing). `env` values are treated as secrets: the gateway stores
- * them, the app does not.
- *
- * The gateway does not reject an entry that is already configured — it overwrites it and
- * switches it back on — so the list read first also guards that: `McpAlreadyAddedError`. */
-export async function installMcpCatalogEntry(
-  rest: Rest,
-  name: string,
-  env: Record<string, string>,
-  profile?: string | null,
-): Promise<McpInstallResult> {
-  const servers = await preflight(rest, profile);
-  if (servers.some((s) => s.name === name)) throw new McpAlreadyAddedError(name);
-  return withSecrets(Object.values(env), () =>
-    rest.post<McpInstallResult>(
-      `/api/mcp/catalog/install${profileQuery(profile, '?')}`,
-      { name, env, enable: true },
-      { timeoutMs: INSTALL_TIMEOUT_MS },
-    ),
-  );
 }

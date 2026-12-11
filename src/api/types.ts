@@ -52,6 +52,10 @@ export interface SessionMessage {
   /** Set on rows the model produced; null on rows the gateway wrote itself
    * (docs/contracts/sessions-extra.md → the closing row of a stopped turn). */
   finish_reason?: string | null;
+  /** 'steer' on a user row delivered into a running turn: `content` carries the model-facing
+   * wrapper, `display_content` what the user typed. */
+  display_kind?: string | null;
+  display_content?: string | null;
 }
 
 export interface MessagesResponse {

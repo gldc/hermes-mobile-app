@@ -39,7 +39,7 @@ test.each([
   sock.serverSend(serverRequest('srq-v1', method, params));
 
   const actions: TurnAction[] = [];
-  const fresh: Omit<RequestCardState, 'status'> = { id: 'srq-v1', kind: 'secure-entry', method, params, legacy: false, receivedAt: 0, anchorKey: null };
+  const fresh: Omit<RequestCardState, 'status'> = { id: 'srq-v1', kind: 'secure-entry', method, params, receivedAt: 0, anchorKey: null };
   const responder = createRequestResponder({
     registry,
     call: client.call.bind(client),

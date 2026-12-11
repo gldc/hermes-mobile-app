@@ -1,27 +1,39 @@
 {
-  "tag": "v2026.9.24",
-  "commit": "f97608f178d1ffeca59860195ab7da295f7c8e5f",
+  "tag": "v1.0.0",
+  "commit": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
   "source": "NousResearch/hermes-agent",
   "files": {
     "json-rpc-channel.ts": {
-      "upstream_sha256": "39ca0506154add3036c833ec092b6d36c9da8860025e80fe9813c060364dc18a",
-      "vendored_sha256": "780b32c5c2f7b5d4ddd0a7e25b62f03b608a82e70a228baf7092643ecc2d6b57"
+      "upstream_sha256": "ad1efde8a91a176ad6ed05c869933947d27b9d6783a272d455cf56f31145cf1c",
+      "vendored_sha256": "a4a5b93866511342313ae9fe8189ca597063f96c923887d17734a007a640c200"
     },
     "json-rpc-gateway.ts": {
-      "upstream_sha256": "e9d41048d763c027a4493e45b8a9ba094602f293cbf4a160bc3807a5eb4f14cb",
-      "vendored_sha256": "82e5ff800a17d1ba1b26c421125473a12d72d45b293579c4b4d8857e0d490aa3"
+      "upstream_sha256": "6c488f45fc4e81a7116d98962c81638fc9e3fe14ec481424c500454cc81aa91c",
+      "vendored_sha256": "87b14cc048963634581bf02c2a25ea5a057a4a11ab0969276cfca7629fdee10b"
     },
     "gateway-events.ts": {
-      "upstream_sha256": "f2172b313c2002d15784d0d74c988cb00e15011220fa9d26d5ce38222d2611e0",
-      "vendored_sha256": "0f429642897210cd2db3291933f15c05d49ff18a5532e01f582b37f3fe5832fc"
+      "upstream_sha256": "0c44bbb5b2c76a5b355654438d0cb7a77bfe85b592b7fb89d17b3f25d271ed00",
+      "vendored_sha256": "d464a02fbf452de873095074c3ec8b737bda40fa3f9e01177498b864a1833cce"
     },
     "gateway-contract.generated.ts": {
-      "upstream_sha256": "e41fcf57c1f6e43bebe34cb99a4f2a695edde6eae796faf65da7b230408cd071",
-      "vendored_sha256": "e41fcf57c1f6e43bebe34cb99a4f2a695edde6eae796faf65da7b230408cd071"
+      "upstream_sha256": "cff6cf5a53b6b5d773414eac57f741b0b6766ab79a13985cd1a2b2683555b0ad",
+      "vendored_sha256": "cff6cf5a53b6b5d773414eac57f741b0b6766ab79a13985cd1a2b2683555b0ad"
+    },
+    "gateway-liveness-policy.ts": {
+      "upstream_sha256": "0cbc621709332e94447c223cc37442bab04ebc6a41ec5431aca958e776464f37",
+      "vendored_sha256": "0cbc621709332e94447c223cc37442bab04ebc6a41ec5431aca958e776464f37"
+    },
+    "user-device.ts": {
+      "upstream_sha256": "a35646ffb15dadd95b30bb609794c43dd8541fd763118fd2e1a041eb4788fc8b",
+      "vendored_sha256": "cfb5132bf92f403d6318e7b359ee2a82da96f7d55b31cdaf03cbadcc4c5159c1"
+    },
+    "websocket-url.ts": {
+      "upstream_sha256": "d371057caae1ae965c4e17e7f334f5fe47cb369f88159e5d5f024e31a7280843",
+      "vendored_sha256": "d371057caae1ae965c4e17e7f334f5fe47cb369f88159e5d5f024e31a7280843"
     },
     "LICENSE": {
-      "upstream_sha256": "821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6",
-      "vendored_sha256": "821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6"
+      "upstream_sha256": "15557f5853f3906298ffc1da1b977def39b65bd7f7c63d6cc3d5161ea5c505e3",
+      "vendored_sha256": "15557f5853f3906298ffc1da1b977def39b65bd7f7c63d6cc3d5161ea5c505e3"
     }
   }
 }

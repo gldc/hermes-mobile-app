@@ -286,6 +286,9 @@ export function Sidebar({ open, width }: { open: boolean; width: number }) {
                 setSessions((prev) => prev.filter((s) => s.id !== session.id));
                 setTotal((t) => Math.max(0, t - 1));
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                // Don't leave a chat the gateway no longer has on screen.
+                const onScreen = chatOnScreen(pathname, getStartedDraft());
+                if (onScreen === session.id || onScreen === sessionPinId(session)) router.replace('/chat/new');
               } catch (e) {
                 handleActionError(e, 'Delete');
               }
@@ -294,7 +297,7 @@ export function Sidebar({ open, width }: { open: boolean; width: number }) {
         ],
       );
     },
-    [handleActionError, activeProfile],
+    [handleActionError, activeProfile, pathname],
   );
 
   const applyRename = useCallback(

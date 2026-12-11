@@ -4,8 +4,8 @@
 // Sequence per attempt:
 //   1. client.connect(fresh ticket URL) — the adapter invalidates the old generation first and
 //      resolves only after gateway.ready (+1 tick), so capabilities precede resume.
-//   2. session.resume (open_requests are routed into cards by the channel before it resolves;
-//      running/status/inflight seed the turn state).
+//   2. session.resume (open_requests are routed into cards by the channel before it resolves,
+//      `prompts` right after; `running` seeds the turn state).
 //   3. history replace (cards live outside items, so they survive). start({historyLoaded:true})
 //      skips it on the initial run: the screen's first paint already loaded it (review I1).
 //   4. in-flight replay via session.events.since, from the turn anchor (fallback: the highest
@@ -15,31 +15,34 @@
 //      the watermark is replayed, and step 3 is skipped unless a turn ended in the gap (A1;
 //      see historyAndReplay).
 //   5. live events that arrived during 2–4 were parked; flush them in seq order, deduped.
-import type { GatewayClient } from '@/api/gatewayClient';
-import type { GatewayEvent, RpcMethods } from '@/vendor/hermes-gateway';
+import { RpcError, type GatewayClient, type GatewayRpcMethods } from '@/api/gatewayClient';
+import type { CanonicalPendingPrompt, GatewayEvent } from '@/vendor/hermes-gateway';
 import { backoffMs, MAX_RECONNECT_ATTEMPTS } from './reconnect';
-import { resumeRunning, type TurnAction } from './turn-controller';
+import { promptCardId, resumeRunning, type TurnAction } from './turn-controller';
 
-type ResumeResult = RpcMethods['session.resume']['result'];
+type ResumeResult = GatewayRpcMethods['session.resume']['result'];
 
 export type ReconnectTrigger = 'close' | 'heartbeat' | 'foreground' | 'stop-timeout';
 
 export type ReconnectPhase =
   | { kind: 'attempt'; attempt: number; max: number }
   | { kind: 'ready' }
-  | { kind: 'failed' };
+  /** `gone`: the gateway no longer has this chat, so no retry was attempted. */
+  | { kind: 'failed'; gone?: boolean };
 
 export interface OrchestratorDeps {
   client: Pick<GatewayClient, 'connect' | 'invalidate' | 'call' | 'isOpen'>;
   mintUrl: () => Promise<string>;
   storedSessionId: () => string | null;
-  resumeParams: () => RpcMethods['session.resume']['params'];
+  resumeParams: () => GatewayRpcMethods['session.resume']['params'];
   loadHistory: (storedId: string) => Promise<void>;
   dispatch: (a: TurnAction) => void;
   /** The ONE event sink (live and replayed). Replayed events arrive with `replayed: true`. */
   applyReplayedEvent: (e: GatewayEvent) => void;
   onLiveSessionId: (liveId: string) => void;
   sleep: (ms: number) => Promise<void>;
+  /** The session prompts the resume lists as open (they become cards). */
+  onPrompts?: (prompts: CanonicalPendingPrompt[], lastSequence?: number) => void;
   /** Additive (see plan "Contract deviations"): the full resume result (model pill, claim). */
   onResumed?: (res: ResumeResult) => void;
   /** Additive: progress for the reconnect note / error line / ready flag. */
@@ -59,6 +62,8 @@ export interface ReconnectOrchestrator {
   start(opts?: StartOptions): Promise<void>;
   onLiveEvent(e: GatewayEvent): void;
   noteSeq(sessionId: string, seq: number): void;
+  /** A session's replay epoch, from a create or resume result. */
+  noteEpoch(sessionId: string, replayEpoch: unknown): void;
   dispose(): void;
 }
 
@@ -74,13 +79,17 @@ function seqOf(e: GatewayEvent): number | null {
  */
 export function seedFromResume(
   res: ResumeResult,
-  sink: Pick<OrchestratorDeps, 'onLiveSessionId' | 'onResumed' | 'dispatch'>,
+  sink: Pick<OrchestratorDeps, 'onLiveSessionId' | 'onResumed' | 'onPrompts' | 'dispatch'>,
 ): boolean {
   sink.onLiveSessionId(res.session_id);
   sink.onResumed?.(res);
   const running = resumeRunning(res);
-  // The channel re-delivered these as cards before the resume resolved: they stay open (I2).
-  const openRequestIds = Array.isArray(res.open_requests) ? res.open_requests.map((r) => r.id) : undefined;
+  if (res.prompts) sink.onPrompts?.(res.prompts, res.last_sequence);
+  // Everything this resume lists as open keeps its card (I2); other prompt cards are over.
+  const openRequestIds =
+    res.open_requests || res.prompts
+      ? [...(res.open_requests ?? []).map((r) => r.id), ...(res.prompts ?? []).map((p) => promptCardId(p.prompt_id))]
+      : undefined;
   sink.dispatch({ type: 'resume.seeded', running, openRequestIds });
   return running;
 }
@@ -91,7 +100,8 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
   // Replaying from it while a turn runs restores the pre-drop streamed text that the history
   // replace removed; the "apply only after the batch's last message.complete" rule dedupes.
   const turnAnchors = new Map<string, number>();
-  let epoch: string | null = null;
+  // v1.0.0 replay epochs are per session: a new one means that session's seqs restarted.
+  const epochs = new Map<string, string>();
   let inflight: Promise<void> | null = null;
   let parked: GatewayEvent[] | null = null;
   let disposed = false;
@@ -116,36 +126,38 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
     deps.applyReplayedEvent(e);
   }
 
-  // Backend restart: seq counters reset, old watermarks/anchors describe a numbering that no
-  // longer exists. One implementation (contract §8) — used by adoptEpoch and replay()'s epoch
-  // mismatch branch below.
-  function resetWatermarks(): void {
-    watermarks.clear();
-    turnAnchors.clear();
+  /** The session's seqs no longer mean anything (new epoch, or the ring cannot answer for them):
+   * forget them and rely on history. Other sessions are untouched. */
+  function forget(sessionId: string): void {
+    watermarks.delete(sessionId);
+    turnAnchors.delete(sessionId);
   }
 
-  function adoptEpoch(e: GatewayEvent): void {
-    const next = (e.payload as { replay_epoch?: unknown } | undefined)?.replay_epoch;
-    if (typeof next !== 'string' || !next) return;
-    if (epoch !== null && epoch !== next) resetWatermarks();
-    epoch = next;
+  /** Records a session's epoch (create / resume results, every event frame). */
+  function noteEpoch(sessionId: string, next: unknown): void {
+    if (!sessionId || typeof next !== 'string' || !next) return;
+    const prev = epochs.get(sessionId);
+    if (prev !== undefined && prev !== next) forget(sessionId);
+    epochs.set(sessionId, next);
   }
 
-  type SinceResult = RpcMethods['session.events.since']['result'];
+  type SinceResult = GatewayRpcMethods['session.events.since']['result'];
 
-  /** One `session.events.since`. null on failure (0.20.4 -32601 / transient: the live stream
-   * carries on) or when the backend restarted (epoch changed: the old seqs mean nothing). */
+  /** One `session.events.since`. null on a transient failure (the live stream carries on) or when
+   * the session's epoch changed (the old seqs mean nothing). */
   async function eventsSince(liveId: string, lastSeen: number): Promise<SinceResult | null> {
+    const asked = epochs.get(liveId);
     let res: SinceResult | undefined;
     try {
-      res = await deps.client.call('session.events.since', { session_id: liveId, last_seen: lastSeen });
+      // Without its epoch the gateway answers `snapshot_required` and no events.
+      res = await deps.client.call('session.events.since', { session_id: liveId, last_seen: lastSeen, replay_epoch: asked });
     } catch {
       return null;
     }
     if (!res) return null;
-    if (epoch !== null && res.epoch && res.epoch !== epoch) {
-      resetWatermarks();
-      epoch = res.epoch;
+    const current = res.replay_epoch || res.epoch;
+    if (asked !== undefined && current && current !== asked) {
+      noteEpoch(liveId, current);
       return null;
     }
     return res;
@@ -202,6 +214,7 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
       }
     }
     await loadHistory();
+    if (probe?.truncated) forget(liveId); // `snapshot_required`: history is all there is
     if (disposed || !probe || probe.truncated) return;
     const res = await eventsSince(liveId, anchor);
     if (disposed || res === null) return;
@@ -286,6 +299,7 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
       if (storedId) {
         const res = await deps.client.call('session.resume', deps.resumeParams());
         if (disposed) return;
+        noteEpoch(res.session_id, res.replay_epoch); // before the replay reads the watermark
         const running = seedFromResume(res, deps);
         if (running) await historyAndReplay(storedId, res.session_id, skipHistory);
         else if (!skipHistory) await deps.loadHistory(storedId);
@@ -293,7 +307,7 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
       }
       // Fix round 1: a trigger that JOINS this run (singleFlight) after session.resume must not
       // resolve `ready` on a socket that died in the meantime. loadHistory is a REST call and a
-      // replay RPC failure is deliberately swallowed (0.20.4 -32601 compat), so neither one
+      // replay RPC failure is deliberately swallowed, so neither one
       // notices a closed socket — nothing else touches the socket again before flushParked().
       // Fail the attempt here so the retry loop redials (spec §7: one single-flight sequence per
       // reconnect trigger; a joined trigger must not be silently dropped on a dead connection).
@@ -322,7 +336,6 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
   return {
     reconnect(_trigger) {
       return singleFlight(async () => {
-        deps.dispatch({ type: 'socket.lost' });
         for (let attempt = 1; attempt <= MAX_RECONNECT_ATTEMPTS; attempt++) {
           if (disposed) return;
           deps.onPhase?.({ kind: 'attempt', attempt, max: MAX_RECONNECT_ATTEMPTS });
@@ -332,7 +345,11 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
             await runSequence();
             if (!disposed) deps.onPhase?.({ kind: 'ready' });
             return;
-          } catch {
+          } catch (e) {
+            if (e instanceof RpcError && e.reason === 'not_found') {
+              if (!disposed) deps.onPhase?.({ kind: 'failed', gone: true });
+              return;
+            }
             // next attempt, longer backoff
           }
         }
@@ -346,7 +363,7 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
       });
     },
     onLiveEvent(e) {
-      if (e.type === 'gateway.ready') adoptEpoch(e);
+      if (e.session_id) noteEpoch(e.session_id, e.replay_epoch);
       if (parked) {
         parked.push(e);
         return;
@@ -354,6 +371,7 @@ export function createReconnectOrchestrator(deps: OrchestratorDeps): ReconnectOr
       applyLive(e);
     },
     noteSeq,
+    noteEpoch,
     dispose() {
       disposed = true;
       parked = null;

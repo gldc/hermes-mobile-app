@@ -46,57 +46,34 @@ Response (200):
 
 ---
 
-## Session rename / title update — SUPPORTED
+## Rename, archive, delete — v1.0.0
 
-`PATCH /api/sessions/{session_id}`
+Run against a local v1.0.0 gateway on 2026-12-10. App module: `src/api/sessions.ts`.
 
-Evidence: `hermes_cli/web_server.py:5952-5991` (model `SessionRename` at 5952-5957, handler at 5960).
+Each mutation first reads `GET /api/sessions/{id}/mutation-snapshot[?profile=]` →
+`{session_id, exists, runtime_revision, runtime_generation, project_id}`, then names it:
 
-Request body (JSON, all fields optional but at least one of `title`/`archived` required):
+- rename: `PATCH /api/sessions/{id}` `{title, profile?, request_id, expected_revision}` (empty title clears)
+- archive: `PATCH` `{archived, profile?, request_id, expected_revision}`
+- delete: `DELETE /api/sessions/{id}?request_id&expected_revision&expected_generation[&profile]`
 
-```json
-{ "title": "New name", "archived": true, "profile": "work" }
-```
+A request without them is refused `409 client_upgrade_required`. Errors are `{detail}`:
+`409 revision_conflict` / `stale_generation` → new snapshot, new `request_id`, retry once;
+`409 session_busy` is shown. With no answer at all, the identical request (same `request_id`) is
+resent once. A gone session's snapshot has `exists: false` and no generation (sending a delete
+anyway answers 422), so the app treats it as already deleted.
 
-- `title: string | null` — renames; empty string or null **clears** the title (line 5978-5980).
-- `archived: bool | null` — soft-archive / restore (line 5984-5985).
-- `profile: string | null` — target another local profile's `state.db` (line 5955-5957). Omit for default.
-- 400 if both `title` and `archived` are omitted (line 5973-5977).
-- 400 with `detail` string if title is too long / invalid / already in use (line 5981-5983).
-- 404 if session id can't be resolved.
-
-Response (200): `{"ok": true, "title": "<current title>"}` plus `"archived": <bool>` only when
-`archived` was in the request (lines 5986-5989).
+There is no separate archive endpoint. The list filters with
+`GET /api/sessions?archived=exclude|only|include`.
 
 ---
 
-## Session delete — SUPPORTED
+## History shapes new in v1.0.0
 
-`DELETE /api/sessions/{session_id}?profile=<name>`
-
-Evidence: `hermes_cli/web_server.py:5938-5949`.
-
-- `profile` query param optional (other local profile's DB).
-- Response: `{"ok": true}`; 404 if not found.
-- Children of a deleted parent are orphaned, not cascade-deleted.
-
-Related bulk endpoints:
-
-- `POST /api/sessions/bulk-delete` — body `{"ids": ["...", ...]}` (max 500, else 400);
-  response `{"ok": true, "deleted": <int actually deleted>}`. Unknown ids silently skipped.
-  Evidence: `web_server.py:5748-5800`.
-- `GET /api/sessions/empty/count` → `{"count": <int>}` (`web_server.py:5803-5816`).
-- `DELETE /api/sessions/empty` → `{"ok": true, "deleted": <int>}` (`web_server.py:5819-5845`).
-- `POST /api/sessions/prune` — body `{"older_than_days": 90, "source": null}` →
-  `{"ok": true, "removed": <int>}`; 400 if `older_than_days < 1` (`web_server.py:6012-6034`).
-
-## Session archive — SUPPORTED (via PATCH, no dedicated verb)
-
-Archive is the `archived` field of `PATCH /api/sessions/{session_id}` (see above). There is no
-separate `/archive` endpoint. List endpoint filters archived rows:
-`GET /api/sessions?archived=exclude|only|include` (`web_server.py:2114-2145`).
-
----
+- A steer delivered inside a running turn is a `user` row with `display_kind: "steer"`;
+  `content` is wrapped in `[OUT-OF-BAND USER MESSAGE …]`, `display_content` is what was typed.
+  A steer that arrives with no tool call left becomes an ordinary user turn.
+- A sent photo is persisted as `text\n@image:<path>`; the app shows `[Photo]`.
 
 ## RAW message rows: `GET /api/sessions/{session_id}/messages` — SUPPORTED
 

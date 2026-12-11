@@ -47,8 +47,6 @@ src/app/          expo-router routes — THIS is the router root, not a top-leve
   connectors.tsx  MCP connectors on the gateway: list, on/off, status from the chat socket
   connectors/server/[name].tsx  one connector: details, on/off, Test (over the chat socket),
                   Sign in (it owns the OAuth sign-in) and Remove — one busy state for all
-  connectors/add.tsx  the gateway's catalog + "Custom server"
-  connectors/catalog/[name].tsx  one catalog entry and its Add form
   connectors/custom.tsx  add a remote server by URL: none / bearer token / OAuth
 src/api/          transport, all unit-tested with injected fetch/socket
   cookieJar.ts    manual cookie store (RN fetch doesn't manage cookies)
@@ -56,7 +54,7 @@ src/api/          transport, all unit-tested with injected fetch/socket
   gatewayClient.ts adapter over the vendored upstream JsonRpcGatewayClient
   chat-transport.ts one per chat screen: client + turn store + request router +
                   reconnect orchestrator, all handlers registered before connect
-  mcp.ts          MCP connector REST calls (servers, OAuth flow, catalog); cleans errors of
+  mcp.ts          MCP connector REST calls (servers, OAuth flow); cleans errors of
                   secret values. Contract: docs/contracts/mcp.md
   mcpSession.ts   connector RPCs over an injected call: mcp.servers.test / .status, reload.mcp
                   (always confirm:true, never `always` — it persists to the gateway's config.yaml)
@@ -96,28 +94,41 @@ src/theme.ts      single source of color truth (warm cream light / charcoal dark
 
 ## Wire contract (server = hermes dashboard, port 9119, gated auth mode)
 
+The app targets hermes-agent v1.0.0 only: no paths for older gateways.
+
 - Login: `POST /auth/password-login` `{provider:"basic", username, password}` → AT/RT cookies.
   Cookies are managed manually (`CookieJar`); every response's `Set-Cookie` must be ingested
   (refresh tokens rotate server-side).
 - WebSocket: mint single-use 30s ticket via `POST /api/auth/ws-ticket`, connect
   `ws(s)://host/api/ws?ticket=…`. A ticket can never be reused — reconnects mint fresh ones.
-- RPC: types come ONLY from src/vendor/hermes-gateway (generated at v2026.9.24); an unknown
-  param key is a compile error. `session.create` (lazy), `session.resume` (after the
-  capability handshake), `prompt.submit {queued:true}` from idle. Server→client requests
-  (approval/clarify/sudo/secret) are answered on the socket; never -32601 them. 0.20.4's
-  `approval.request` event + `approval.respond` stay supported (src/api/legacy-approval.ts).
-- Events: `message.start/delta/complete` (complete carries `status`: complete|error|interrupted),
-  `tool.start/complete` (payload key is `name`, NOT `tool_name`), `status.update`, `error`;
-  server→client request cards arrive via the request router.
+- RPC: types come ONLY from src/vendor/hermes-gateway (generated at v1.0.0); an unknown
+  param key is a compile error. `GatewayRpcMethods` picks the canonical shapes. Never call
+  `runtime.describe` or announce a client `kind`: images would stop auto-attaching.
+- Errors: `4001` is every typed refusal; branch on `RpcError.reason`. Only `not_found` and
+  `permission_denied` on `subscription` mean resume-and-retry.
+- Each session has an execution generation and revision (`src/lib/session-state.ts`); stop,
+  steer, prompt answers and `session.mutate` name them.
+- `session.create` sends `source:"tui"`; `prompt.submit` sends `submission_id`, `queued:true`,
+  `clarify_batch:true` (`src/lib/submit.ts`). One submitter per chat
+  (`ChatTransport.submitter`); never create a second.
+- Approvals (and other clients' clarifies) are events answered by `approval.respond` /
+  `clarify.respond`; the app's own clarifies, sudo and secret are server→client requests
+  answered on the socket, never -32601. docs/contracts/approvals.md.
+- Replay: `session.events.since` needs the session's `replay_epoch`.
+- Events: `message.start/delta/complete` (complete carries `status`: complete|error|interrupted;
+  a failed turn explains itself in `text`, marked by `error_surface`), `tool.start/complete`
+  (payload key is `name`, NOT `tool_name`), `todo.updated`, `subagent.*` (continue after the
+  parent's reply), `status.update`, `error`.
 - History: `GET /api/sessions/{id}/messages` returns raw session-DB rows — text lives in
   `content` (string or parts array), never `text`. Use `messageText()`. A turn stopped right
   after a tool result is stored with the gateway's own closing assistant row ("Operation
   interrupted…", exact texts in docs/contracts/sessions-extra.md); `historyToItems` turns it into
   the "Stopped" marker. A stop at any other point cannot be told from the rows, so that marker
   does not survive a reload.
-- Stop = `session.interrupt` (turn ends via `message.complete status:interrupted`); steer =
-  `session.steer` mid-turn, falling back to `prompt.submit {queued:true}` when rejected (or
-  4010). Turn state is server-driven (`turn-controller`), not set from the composer.
+- Stop = `session.interrupt` (turn ends via `message.complete status:interrupted`), or
+  `prompt.cancel` while our message has not started; steer =
+  `session.steer` mid-turn, falling back to a queued submit when the turn is over. Turn state is
+  server-driven (`turn-controller`), not set from the composer.
 - Request cards live in the turn store, outside `items`, anchored to a transcript key. An OPEN
   card whose anchor a history reload removed draws at the tail until the reconnect sequence
   ends (ready / failed / `start()` rejected), then is pinned under its requester tool row
@@ -148,12 +159,11 @@ src/theme.ts      single source of color truth (warm cream light / charcoal dark
 
 ## Secure entry (sudo/secret) — security rules
 
-The connector add forms follow the same rules through `ConnectorSecretForm`: a bearer token or
-catalog credential lives only in that component's state and in `onSubmit`'s argument, Face ID runs
+The connector add forms follow the same rules through `ConnectorSecretForm`: a bearer token or any
+other credential lives only in that component's state and in `onSubmit`'s argument, Face ID runs
 before the request that carries it, and `src/api/mcp.ts` rebuilds any error from such a request so
-the value cannot leave inside one. Two things can come between Face ID and that request: the fast
-request a catalog install sends first, and one replay of the request by `withAuthRetry` after a
-silent re-login.
+the value cannot leave inside one. One replay of
+the request by `withAuthRetry` after a silent re-login can come between Face ID and that request.
 
 - The typed value lives ONLY in `SecureEntryForm`'s local state and goes straight to the
   response frame: never into the turn store, `items`, a ref, an error, storage, `console.*`,
